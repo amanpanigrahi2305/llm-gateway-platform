@@ -99,6 +99,11 @@ func TestBreakerAndBudgetAndCache(t *testing.T) {
 	if h, mi := testutil.ToFloat64(m.cache.WithLabelValues("hit")), testutil.ToFloat64(m.cache.WithLabelValues("miss")); h != 1 || mi != 2 {
 		t.Errorf("cache hit %v miss %v", h, mi)
 	}
+	m.Attempt("mock-a", 40*time.Millisecond, "temporary")
+	m.Attempt("mock-b", 60*time.Millisecond, "ok")
+	if v := testutil.ToFloat64(m.upstream.WithLabelValues("mock-a", "temporary")); v != 1 {
+		t.Errorf("upstream temporary = %v", v)
+	}
 	m.Limited("k1", limits.ReasonDaily)
 	if v := testutil.ToFloat64(m.limited.WithLabelValues("k1", limits.ReasonDaily)); v != 1 {
 		t.Errorf("limited = %v", v)

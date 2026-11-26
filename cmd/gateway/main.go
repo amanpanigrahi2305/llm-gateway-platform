@@ -142,6 +142,7 @@ func serve(args []string) error {
 
 		FirstTokenTimeout: ttft,
 		OnBreakerChange:   m.BreakerChanged,
+		OnAttempt:         m.Attempt,
 	})
 	if err != nil {
 		return err

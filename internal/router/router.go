@@ -58,6 +58,10 @@ type Options struct {
 	// OnBreakerChange, when set, is called on every breaker state change (for
 	// metrics). It must not block.
 	OnBreakerChange func(provider string, from, to State)
+	// OnAttempt, when set, is called after every provider call with its
+	// duration and result: "ok", or an error class (temporary, timeout,
+	// target_unusable, request_rejected). It must not block.
+	OnAttempt func(provider string, d time.Duration, result string)
 }
 
 // Outcome tells the caller what the router did, for the usage record.
@@ -197,18 +201,28 @@ func (r *Router) tracedAttempt(ctx context.Context, attempt attemptFunc, t Targe
 		attribute.Int("llm_gateway.target_index", index),
 	))
 	defer span.End()
+	callStart := time.Now()
 	started, err := attempt(ctx, t)
+	result := "ok"
 	if err != nil {
 		var pe *providers.Error
 		if errors.As(err, &pe) && pe.Status != 0 {
 			span.SetAttributes(attribute.Int(telemetry.HTTPStatus, pe.Status))
 		}
-		class := map[action]string{retry: "temporary", skip: "target_unusable", stop: "request_rejected"}[classify(err)]
+		result = map[action]string{retry: "temporary", skip: "target_unusable", stop: "request_rejected"}[classify(err)]
 		if errors.Is(err, context.DeadlineExceeded) {
-			class = "timeout"
+			result = "timeout"
 		}
-		span.SetAttributes(attribute.String(telemetry.ErrorType, class), attribute.Bool("llm_gateway.stream_started", started))
-		span.SetStatus(codes.Error, class)
+		if ctx.Err() != nil {
+			// The request's own context ended (client gone or shutdown); the
+			// first-token timer cancels a child context, not this one.
+			result = "client_gone"
+		}
+		span.SetAttributes(attribute.String(telemetry.ErrorType, result), attribute.Bool("llm_gateway.stream_started", started))
+		span.SetStatus(codes.Error, result)
+	}
+	if r.opts.OnAttempt != nil {
+		r.opts.OnAttempt(t.Provider.Name(), time.Since(callStart), result)
 	}
 	return started, err
 }

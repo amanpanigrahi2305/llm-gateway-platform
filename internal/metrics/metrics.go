@@ -46,6 +46,8 @@ type Metrics struct {
 	limited      *prometheus.CounterVec
 	attempts     *prometheus.CounterVec
 	failovers    *prometheus.CounterVec
+	upstream     *prometheus.CounterVec
+	upstreamDur  *prometheus.HistogramVec
 	breaker      *prometheus.GaugeVec
 	breakerMoves *prometheus.CounterVec
 	budgetSpent  *prometheus.GaugeVec
@@ -93,6 +95,11 @@ func New(version string, aliases []string) *Metrics {
 		Help: "Provider calls, retries included, by alias."}, []string{"alias"})
 	m.failovers = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "failovers_total",
 		Help: "Targets passed over before the one that served (or failed last), by alias."}, []string{"alias"})
+	m.upstream = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "upstream_requests_total",
+		Help: "Provider calls by provider and result: ok, temporary, timeout, target_unusable, request_rejected, client_gone. " +
+			"Counts failures that failover hid from clients."}, []string{"provider", "result"})
+	m.upstreamDur = prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: ns, Name: "upstream_duration_seconds",
+		Help: "Duration of one provider call (a stream: until its end).", Buckets: latencyBuckets}, []string{"provider"})
 	m.breaker = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "circuit_breaker_state",
 		Help: "Circuit breaker per provider: 0 closed, 1 half-open, 2 open."}, []string{"provider"})
 	m.breakerMoves = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "circuit_breaker_transitions_total",
@@ -104,7 +111,8 @@ func New(version string, aliases []string) *Metrics {
 	m.inFlight = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "in_flight_requests",
 		Help: "Chat requests being served right now."})
 	for _, c := range []prometheus.Collector{m.requests, m.duration, m.overhead, m.ttft, m.tokens, m.cost, m.saved,
-		m.cache, m.limited, m.attempts, m.failovers, m.breaker, m.breakerMoves, m.budgetSpent, m.budgetLimit, m.inFlight} {
+		m.cache, m.limited, m.attempts, m.failovers, m.upstream, m.upstreamDur, m.breaker, m.breakerMoves,
+		m.budgetSpent, m.budgetLimit, m.inFlight} {
 		f(c)
 	}
 	return m
@@ -161,6 +169,15 @@ func (m *Metrics) ObserveRequest(rec usage.Record, elapsed time.Duration) {
 	if rec.Failovers > 0 {
 		m.failovers.WithLabelValues(alias).Add(float64(rec.Failovers))
 	}
+}
+
+// Attempt is the router's OnAttempt hook: one provider call and its result.
+func (m *Metrics) Attempt(provider string, d time.Duration, result string) {
+	if m == nil {
+		return
+	}
+	m.upstream.WithLabelValues(provider, result).Inc()
+	m.upstreamDur.WithLabelValues(provider).Observe(d.Seconds())
 }
 
 // CacheLookup counts one response cache lookup.

@@ -120,9 +120,11 @@ func TestBreakerHookAndUpstreamTime(t *testing.T) {
 		from, to State
 	}
 	var changes []change
+	var results []string
 	o := opts
 	o.Breaker.Failures = 1
 	o.OnBreakerChange = func(p string, from, to State) { changes = append(changes, change{p, from, to}) }
+	o.OnAttempt = func(p string, _ time.Duration, result string) { results = append(results, p+":"+result) }
 	primary := &fakeProvider{name: "primary", errs: []error{upstream(500)}}
 	backup := &fakeProvider{name: "backup", beforeCall: func() { time.Sleep(3 * time.Millisecond) }}
 	r, _ := newRouterWith(t, o, primary, backup)
@@ -136,6 +138,9 @@ func TestBreakerHookAndUpstreamTime(t *testing.T) {
 	}
 	if out.Upstream < 3*time.Millisecond {
 		t.Errorf("upstream time = %v; want at least the backup's 3 ms", out.Upstream)
+	}
+	if !slices.Equal(results, []string{"primary:temporary", "backup:ok"}) {
+		t.Errorf("attempt results = %v; want primary:temporary, backup:ok", results)
 	}
 }
 
