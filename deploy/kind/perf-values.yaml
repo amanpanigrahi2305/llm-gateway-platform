@@ -1,0 +1,25 @@
+# A second, separate release on the kind cluster for capacity tests
+# (docs/evidence/phase5-capacity.sh), installed on top of deploy/kind/values.yaml:
+#
+#   helm upgrade --install llm-gateway deploy/helm/llm-gateway -n perf --create-namespace \
+#     -f deploy/kind/values.yaml -f deploy/kind/perf-values.yaml
+#
+# One gateway pod (CPU limit 1 from the chart, so "requests per second per pod"
+# is a fixed amount of CPU) with its own mocks, Redis and Postgres. No NodePorts
+# (the main release owns them; the load comes from a k6 Job inside the cluster)
+# and no ServiceMonitor: Prometheus does not scrape it, so overload steps never
+# count against the main release's SLOs. The test reads the pod's /metrics
+# directly instead.
+image:
+  tag: p5
+service:
+  type: ClusterIP
+autoscaling:
+  enabled: false            # the HPA part of the test turns it on with --set
+  minReplicas: 1
+  maxReplicas: 4
+replicaCount: 1
+dev:
+  mockProviders:
+    image: {tag: p5}
+    serviceType: ClusterIP
