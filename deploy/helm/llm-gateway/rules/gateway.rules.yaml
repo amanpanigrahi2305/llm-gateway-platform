@@ -1,0 +1,129 @@
+# Prometheus rules for the gateway: SLIs as recording rules, multi-window
+# burn-rate alerts for the two SLOs (docs/SLOs.md), and alerts for the
+# gateway's dependencies. The chart embeds this file in its PrometheusRule
+# (metrics.prometheusRule.enabled); promtool tests it as is
+# (observability/rules/tests). Every alert links to its runbook.
+#
+# Availability SLO: 99.9% of requests do not fail with a 5xx. 4xx (bad
+#   requests, auth, rate limits and budgets, 499 client gone) are the client's
+#   and not counted. Error budget: 0.1%.
+# Latency SLO: 95% of successful requests spend at most 50 ms in the gateway
+#   itself (llm_gateway_overhead_seconds). Error budget: 5%.
+groups:
+  - name: llm-gateway-sli
+    interval: 30s
+    rules:
+      # Availability: share of counted requests that failed with a 5xx.
+      - record: llm_gateway:availability_errors:ratio_rate5m
+        expr: (sum(rate(llm_gateway_requests_total{status=~"5.."}[5m])) or vector(0)) / sum(rate(llm_gateway_requests_total{status!~"4.."}[5m]))
+      - record: llm_gateway:availability_errors:ratio_rate30m
+        expr: (sum(rate(llm_gateway_requests_total{status=~"5.."}[30m])) or vector(0)) / sum(rate(llm_gateway_requests_total{status!~"4.."}[30m]))
+      - record: llm_gateway:availability_errors:ratio_rate1h
+        expr: (sum(rate(llm_gateway_requests_total{status=~"5.."}[1h])) or vector(0)) / sum(rate(llm_gateway_requests_total{status!~"4.."}[1h]))
+      - record: llm_gateway:availability_errors:ratio_rate2h
+        expr: (sum(rate(llm_gateway_requests_total{status=~"5.."}[2h])) or vector(0)) / sum(rate(llm_gateway_requests_total{status!~"4.."}[2h]))
+      - record: llm_gateway:availability_errors:ratio_rate6h
+        expr: (sum(rate(llm_gateway_requests_total{status=~"5.."}[6h])) or vector(0)) / sum(rate(llm_gateway_requests_total{status!~"4.."}[6h]))
+      - record: llm_gateway:availability_errors:ratio_rate1d
+        expr: (sum(rate(llm_gateway_requests_total{status=~"5.."}[1d])) or vector(0)) / sum(rate(llm_gateway_requests_total{status!~"4.."}[1d]))
+      - record: llm_gateway:availability_errors:ratio_rate3d
+        expr: (sum(rate(llm_gateway_requests_total{status=~"5.."}[3d])) or vector(0)) / sum(rate(llm_gateway_requests_total{status!~"4.."}[3d]))
+      # Latency: share of successful requests with more than 50 ms of overhead.
+      - record: llm_gateway:overhead_slow:ratio_rate5m
+        expr: 1 - sum(rate(llm_gateway_overhead_seconds_bucket{le="0.05"}[5m])) / sum(rate(llm_gateway_overhead_seconds_count[5m]))
+      - record: llm_gateway:overhead_slow:ratio_rate30m
+        expr: 1 - sum(rate(llm_gateway_overhead_seconds_bucket{le="0.05"}[30m])) / sum(rate(llm_gateway_overhead_seconds_count[30m]))
+      - record: llm_gateway:overhead_slow:ratio_rate1h
+        expr: 1 - sum(rate(llm_gateway_overhead_seconds_bucket{le="0.05"}[1h])) / sum(rate(llm_gateway_overhead_seconds_count[1h]))
+      - record: llm_gateway:overhead_slow:ratio_rate2h
+        expr: 1 - sum(rate(llm_gateway_overhead_seconds_bucket{le="0.05"}[2h])) / sum(rate(llm_gateway_overhead_seconds_count[2h]))
+      - record: llm_gateway:overhead_slow:ratio_rate6h
+        expr: 1 - sum(rate(llm_gateway_overhead_seconds_bucket{le="0.05"}[6h])) / sum(rate(llm_gateway_overhead_seconds_count[6h]))
+      - record: llm_gateway:overhead_slow:ratio_rate1d
+        expr: 1 - sum(rate(llm_gateway_overhead_seconds_bucket{le="0.05"}[1d])) / sum(rate(llm_gateway_overhead_seconds_count[1d]))
+      - record: llm_gateway:overhead_slow:ratio_rate3d
+        expr: 1 - sum(rate(llm_gateway_overhead_seconds_bucket{le="0.05"}[3d])) / sum(rate(llm_gateway_overhead_seconds_count[3d]))
+
+  - name: llm-gateway-slo-alerts
+    rules:
+      # Fast burn (page): 2% of the 30-day budget gone in 1 h (14.4x), or 5% in 6 h (6x).
+      - alert: GatewayAvailabilityBudgetBurnFast
+        expr: |
+          (llm_gateway:availability_errors:ratio_rate1h > (14.4 * 0.001) and llm_gateway:availability_errors:ratio_rate5m > (14.4 * 0.001))
+          or
+          (llm_gateway:availability_errors:ratio_rate6h > (6 * 0.001) and llm_gateway:availability_errors:ratio_rate30m > (6 * 0.001))
+        for: 2m
+        labels: {severity: critical, slo: availability}
+        annotations:
+          summary: Gateway errors are using up the availability error budget fast
+          description: Server errors (5xx) are high enough to use the 30-day budget of the 99.9% availability SLO within days.
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/GatewayAvailabilityBudgetBurn.md
+      # Slow burn (ticket): 10% of the budget in 1 day (3x), or in 3 days (1x).
+      - alert: GatewayAvailabilityBudgetBurnSlow
+        expr: |
+          (llm_gateway:availability_errors:ratio_rate1d > (3 * 0.001) and llm_gateway:availability_errors:ratio_rate2h > (3 * 0.001))
+          or
+          (llm_gateway:availability_errors:ratio_rate3d > 0.001 and llm_gateway:availability_errors:ratio_rate6h > 0.001)
+        for: 15m
+        labels: {severity: warning, slo: availability}
+        annotations:
+          summary: Gateway errors are slowly using up the availability error budget
+          description: Server errors (5xx) are above the rate the 99.9% availability SLO allows.
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/GatewayAvailabilityBudgetBurn.md
+      - alert: GatewayLatencyBudgetBurnFast
+        expr: |
+          (llm_gateway:overhead_slow:ratio_rate1h > (14.4 * 0.05) and llm_gateway:overhead_slow:ratio_rate5m > (14.4 * 0.05))
+          or
+          (llm_gateway:overhead_slow:ratio_rate6h > (6 * 0.05) and llm_gateway:overhead_slow:ratio_rate30m > (6 * 0.05))
+        for: 2m
+        labels: {severity: critical, slo: latency}
+        annotations:
+          summary: The gateway's own overhead is using up the latency error budget fast
+          description: Too many requests spend more than 50 ms in the gateway itself (not counting provider time).
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/GatewayLatencyBudgetBurn.md
+      - alert: GatewayLatencyBudgetBurnSlow
+        expr: |
+          (llm_gateway:overhead_slow:ratio_rate1d > (3 * 0.05) and llm_gateway:overhead_slow:ratio_rate2h > (3 * 0.05))
+          or
+          (llm_gateway:overhead_slow:ratio_rate3d > 0.05 and llm_gateway:overhead_slow:ratio_rate6h > 0.05)
+        for: 15m
+        labels: {severity: warning, slo: latency}
+        annotations:
+          summary: The gateway's own overhead is slowly using up the latency error budget
+          description: More than 5% of requests spend over 50 ms in the gateway itself.
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/GatewayLatencyBudgetBurn.md
+
+  - name: llm-gateway-dependencies
+    rules:
+      - alert: ProviderCircuitOpen
+        expr: max by (provider) (llm_gateway_circuit_breaker_state) == 2
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Circuit breaker open for provider {{ $labels.provider }}"
+          description: "The gateway skips {{ $labels.provider }} and fails over to the next target of each alias."
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/ProviderCircuitOpen.md
+      - alert: BudgetNearlyExhausted
+        expr: max by (key_id, period) (llm_gateway_budget_spent_usd / llm_gateway_budget_limit_usd) >= 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Key {{ $labels.key_id }} has used 80% of its {{ $labels.period }} budget"
+          description: "Requests from {{ $labels.key_id }} will get 429 budget_exceeded when the {{ $labels.period }} budget is used up."
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/BudgetNearlyExhausted.md
+      - alert: LimitStoreDown
+        expr: min(llm_gateway_limit_store_up) == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: The rate-limit store (Redis) is not answering
+          description: With on_store_error fail_open, rate limits and budgets are not enforced; with fail_closed, requests get 503.
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/LimitStoreDown.md
+      - alert: LedgerWritesFailing
+        expr: sum(rate(llm_gateway_ledger_records_total{result=~"failed|dropped"}[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Usage records are not reaching the ledger
+          description: Usage records are being dropped or failing to write to Postgres; cost and usage reports will have gaps.
+          runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/LedgerWritesFailing.md

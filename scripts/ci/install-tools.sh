@@ -54,6 +54,9 @@ for t in "${tools[@]}"; do
     terraform) install_one terraform \
       https://releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_amd64.zip \
       e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b terraform ;;
+    promtool) install_one promtool \
+      https://github.com/prometheus/prometheus/releases/download/v3.16.0/prometheus-3.16.0.linux-amd64.tar.gz \
+      68727009472a2c02e1ff7f062fd5b3e637285bffc8fc2d340c76fb449d6e0f34 prometheus-3.16.0.linux-amd64/promtool ;;
     tflint) install_one tflint \
       https://github.com/terraform-linters/tflint/releases/download/v0.66.0/tflint_linux_amd64.zip \
       22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e tflint ;;

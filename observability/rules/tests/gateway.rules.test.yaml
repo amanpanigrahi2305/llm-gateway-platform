@@ -1,0 +1,223 @@
+# Unit tests for deploy/helm/llm-gateway/rules/gateway.rules.yaml:
+#   promtool test rules observability/rules/tests/gateway.rules.test.yaml
+rule_files:
+  - ../../../deploy/helm/llm-gateway/rules/gateway.rules.yaml
+evaluation_interval: 30s
+
+tests:
+  - name: 5% server errors page (fast availability burn)
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="200",stream="false"}'
+        values: '0+100x120'
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="502",stream="false"}'
+        values: '0+5x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: GatewayAvailabilityBudgetBurnFast
+        exp_alerts:
+          - exp_labels: {severity: critical, slo: availability}
+            exp_annotations: &avail_fast
+              summary: Gateway errors are using up the availability error budget fast
+              description: Server errors (5xx) are high enough to use the 30-day budget of the 99.9% availability SLO within days.
+              runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/GatewayAvailabilityBudgetBurn.md
+
+  # The two page conditions, each on its own (the 5% test above meets both).
+  - name: a 40-minute burst of 5% errors after 6 clean hours pages through the 1 h window only
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="200",stream="false"}'
+        values: '0+100x420'
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="502",stream="false"}'
+        values: '0x360 5+5x59'
+    alert_rule_test:
+      - eval_time: 400m   # 1 h ratio ~3.1% (> 1.44%), 6 h ratio ~0.54% (< 0.6%)
+        alertname: GatewayAvailabilityBudgetBurnFast
+        exp_alerts:
+          - exp_labels: {severity: critical, slo: availability}
+            exp_annotations: *avail_fast
+
+  - name: a steady 1% error rate pages through the 6 h window only
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="200",stream="false"}'
+        values: '0+100x420'
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="502",stream="false"}'
+        values: '0+1x420'
+    alert_rule_test:
+      - eval_time: 400m   # 1 h ratio ~0.99% (< 1.44%), 6 h ratio ~0.99% (> 0.6%)
+        alertname: GatewayAvailabilityBudgetBurnFast
+        exp_alerts:
+          - exp_labels: {severity: critical, slo: availability}
+            exp_annotations: *avail_fast
+
+  - name: 0.05% server errors stay inside the budget (no alert)
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="200",stream="false"}'
+        values: '0+2000x120'
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="502",stream="false"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 110m
+        alertname: GatewayAvailabilityBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: GatewayAvailabilityBudgetBurnSlow
+        exp_alerts: []
+
+  - name: client errors and rate limits do not count against the SLO
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="200",stream="false"}'
+        values: '0+100x120'
+      - series: 'llm_gateway_requests_total{alias="fast",provider="",status="429",stream="false"}'
+        values: '0+50x120'
+      - series: 'llm_gateway_requests_total{alias="",provider="",status="401",stream="false"}'
+        values: '0+50x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: GatewayAvailabilityBudgetBurnFast
+        exp_alerts: []
+
+  - name: 4xx do not dilute the error ratio (2 errors per 102 counted requests page)
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="200",stream="false"}'
+        values: '0+100x120'
+      - series: 'llm_gateway_requests_total{alias="fast",provider="mock-a",status="502",stream="false"}'
+        values: '0+2x120'
+      - series: 'llm_gateway_requests_total{alias="fast",provider="",status="429",stream="false"}'
+        values: '0+300x120'
+    alert_rule_test:
+      - eval_time: 70m   # 1.96% of counted requests; 0.5% if 4xx were counted (no page)
+        alertname: GatewayAvailabilityBudgetBurnFast
+        exp_alerts:
+          - exp_labels: {severity: critical, slo: availability}
+            exp_annotations: *avail_fast
+
+  - name: 80% of requests over 50 ms of overhead page (fast latency burn)
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_overhead_seconds_bucket{le="0.05",stream="false"}'
+        values: '0+20x120'
+      - series: 'llm_gateway_overhead_seconds_count{stream="false"}'
+        values: '0+100x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: GatewayLatencyBudgetBurnFast
+        exp_alerts:
+          - exp_labels: {severity: critical, slo: latency}
+            exp_annotations:
+              summary: The gateway's own overhead is using up the latency error budget fast
+              description: Too many requests spend more than 50 ms in the gateway itself (not counting provider time).
+              runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/GatewayLatencyBudgetBurn.md
+
+  - name: 20% slow overhead opens a ticket (slow burn) but does not page
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_overhead_seconds_bucket{le="0.05",stream="false"}'
+        values: '0+80x1500'
+      - series: 'llm_gateway_overhead_seconds_count{stream="false"}'
+        values: '0+100x1500'
+    alert_rule_test:
+      - eval_time: 1440m   # 20%: above 3x (15%), below 6x (30%) and 14.4x (72%)
+        alertname: GatewayLatencyBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 1440m
+        alertname: GatewayLatencyBudgetBurnSlow
+        exp_alerts:
+          - exp_labels: {severity: warning, slo: latency}
+            exp_annotations:
+              summary: The gateway's own overhead is slowly using up the latency error budget
+              description: More than 5% of requests spend over 50 ms in the gateway itself.
+              runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/GatewayLatencyBudgetBurn.md
+
+  - name: fast overhead does not alert
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_overhead_seconds_bucket{le="0.05",stream="false"}'
+        values: '0+99x120'
+      - series: 'llm_gateway_overhead_seconds_count{stream="false"}'
+        values: '0+100x120'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: GatewayLatencyBudgetBurnFast
+        exp_alerts: []
+
+  - name: an open breaker alerts after 1 minute, per provider
+    interval: 30s
+    input_series:
+      - series: 'llm_gateway_circuit_breaker_state{provider="mock-a",pod="p1"}'
+        values: '0 0 2 2 2 2 2 2'
+      - series: 'llm_gateway_circuit_breaker_state{provider="mock-b",pod="p1"}'
+        values: '0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: ProviderCircuitOpen
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ProviderCircuitOpen
+        exp_alerts:
+          - exp_labels: {provider: mock-a, severity: warning}
+            exp_annotations:
+              summary: Circuit breaker open for provider mock-a
+              description: The gateway skips mock-a and fails over to the next target of each alias.
+              runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/ProviderCircuitOpen.md
+
+  - name: a key at 85% of its daily budget alerts
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_budget_spent_usd{key_id="team-a",period="day",pod="p1"}'
+        values: '85x10'
+      - series: 'llm_gateway_budget_limit_usd{key_id="team-a",period="day",pod="p1"}'
+        values: '100x10'
+      - series: 'llm_gateway_budget_spent_usd{key_id="team-b",period="day",pod="p1"}'
+        values: '10x10'
+      - series: 'llm_gateway_budget_limit_usd{key_id="team-b",period="day",pod="p1"}'
+        values: '100x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BudgetNearlyExhausted
+        exp_alerts:
+          - exp_labels: {key_id: team-a, period: day, severity: warning}
+            exp_annotations:
+              summary: Key team-a has used 80% of its day budget
+              description: Requests from team-a will get 429 budget_exceeded when the day budget is used up.
+              runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/BudgetNearlyExhausted.md
+
+  - name: the limit store being down alerts
+    interval: 30s
+    input_series:
+      - series: 'llm_gateway_limit_store_up{pod="p1"}'
+        values: '1 1 0 0 0 0 0 0'
+      - series: 'llm_gateway_limit_store_up{pod="p2"}'
+        values: '1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LimitStoreDown
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: The rate-limit store (Redis) is not answering
+              description: With on_store_error fail_open, rate limits and budgets are not enforced; with fail_closed, requests get 503.
+              runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/LimitStoreDown.md
+
+  - name: failing ledger writes alert, a healthy ledger does not
+    interval: 1m
+    input_series:
+      - series: 'llm_gateway_ledger_records_total{result="failed",pod="p1"}'
+        values: '0+10x20'
+      - series: 'llm_gateway_ledger_records_total{result="written",pod="p2"}'
+        values: '0+100x20'
+      - series: 'llm_gateway_ledger_records_total{result="failed",pod="p2"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LedgerWritesFailing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Usage records are not reaching the ledger
+              description: Usage records are being dropped or failing to write to Postgres; cost and usage reports will have gaps.
+              runbook_url: https://github.com/amanpanigrahi2305/llm-gateway-platform/blob/main/observability/runbooks/LedgerWritesFailing.md

@@ -40,5 +40,6 @@ config:
 metrics:
   serviceMonitor: {enabled: true}
   dashboards: {enabled: true}
+  prometheusRule: {enabled: true}   # SLO burn-rate and dependency alerts (docs/SLOs.md)
 tracing:
   otlpEndpoint: http://otel-collector.observability:4318

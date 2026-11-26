@@ -37,7 +37,7 @@ jobs:
         run: go test -race -count=1 ./...
 
   checks:
-    name: checks (gitleaks, actionlint, helm lint, checkov)
+    name: checks (gitleaks, actionlint, helm lint, alert rules, checkov)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -47,8 +47,10 @@ jobs:
           persist-credentials: false
       - name: install tools
         run: |
-          scripts/ci/install-tools.sh gitleaks actionlint helm
+          scripts/ci/install-tools.sh gitleaks actionlint helm promtool
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: alert rules (promtool check and unit tests)
+        run: make rules-test
       - name: gitleaks (secrets in any commit)
         run: gitleaks git . --redact --no-banner
       - name: actionlint (workflow files)

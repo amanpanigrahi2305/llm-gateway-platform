@@ -11,7 +11,7 @@ KIND_NAME  := llm-gateway
 METRICS_SERVER_VERSION := v0.9.1
 
 .PHONY: help build test test-integration lint fmt run-mock run-gateway gen-key clean dev-up dev-down \
-	docker-build docker-build-multiarch compose-up compose-down helm-lint kind-up deploy kind-load observability-up gitops-up smoke scan kind-down tf-check aws-up aws-down
+	docker-build docker-build-multiarch compose-up compose-down helm-lint kind-up deploy kind-load observability-up gitops-up rules-test smoke scan kind-down tf-check aws-up aws-down
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -98,6 +98,10 @@ observability-up: ## Prometheus, Alertmanager, Grafana, Tempo and the OTel Colle
 
 gitops-up: ## monitoring, Argo CD, Argo Rollouts, an in-cluster git server and the gateway Application on kind
 	scripts/gitops/up.sh
+
+rules-test: ## check the Prometheus rules and run their unit tests (promtool)
+	promtool check rules deploy/helm/llm-gateway/rules/gateway.rules.yaml
+	promtool test rules observability/rules/tests/gateway.rules.test.yaml
 
 smoke: ## smoke test the gateway on kind (after deploy)
 	scripts/ci/kind-smoke.sh
