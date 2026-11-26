@@ -90,7 +90,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(llm_gateway_requests_total{status=~\"5..\"}[$__rate_interval])) / clamp_min(sum(rate(llm_gateway_requests_total[$__rate_interval])), 1e-9)",
+          "expr": "(sum(rate(llm_gateway_requests_total{status=~\"5..\"}[$__rate_interval])) or vector(0)) / clamp_min(sum(rate(llm_gateway_requests_total[$__rate_interval])), 1e-9)",
           "legendFormat": "",
           "refId": "A"
         }
@@ -579,7 +579,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (reason) (rate(llm_gateway_rate_limited_total[$__rate_interval]))",
+          "expr": "sum by (reason) (rate(llm_gateway_rate_limited_total[$__rate_interval])) or vector(0)",
           "legendFormat": "{{reason}}",
           "refId": "A"
         }

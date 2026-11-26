@@ -79,7 +79,9 @@ def dashboard(uid, title, panels, desc):
     }
 
 
-ERR_SHARE = (f'sum(rate({REQ}{{status=~"5.."}}[{RI}])) / clamp_min(sum(rate({REQ}[{RI}])), 1e-9)')
+# "or vector(0)": with no matching series a sum is empty, and Grafana would show
+# "No data" instead of 0 when nothing failed.
+ERR_SHARE = (f'(sum(rate({REQ}{{status=~"5.."}}[{RI}])) or vector(0)) / clamp_min(sum(rate({REQ}[{RI}])), 1e-9)')
 
 health = dashboard("llm-gateway-health", "LLM Gateway / Service health", [
     stat("Requests / s", f"sum(rate({REQ}[{RI}]))", "reqps", (0, 0, 4, 4)),
@@ -102,7 +104,7 @@ health = dashboard("llm-gateway-health", "LLM Gateway / Service health", [
                             (q(0.95, "llm_gateway_overhead_seconds"), "p95"),
                             (q(0.99, "llm_gateway_overhead_seconds"), "p99")], "s", (12, 12, 12, 8)),
     ts("In-flight requests by pod", [("sum by (pod) (llm_gateway_in_flight_requests)", "{{pod}}")], "short", (0, 20, 12, 8)),
-    ts("Refused by limits / s", [(f"sum by (reason) (rate(llm_gateway_rate_limited_total[{RI}]))", "{{reason}}")],
+    ts("Refused by limits / s", [(f"sum by (reason) (rate(llm_gateway_rate_limited_total[{RI}])) or vector(0)", "{{reason}}")],
        "reqps", (12, 20, 12, 8)),
 ], "Traffic, errors, latency, time to first token and gateway overhead.")
 
@@ -110,9 +112,11 @@ cost = dashboard("llm-gateway-cost", "LLM Gateway / Cost", [
     stat("USD / hour (now)", f"sum(rate(llm_gateway_cost_usd_total[{RI}])) * 3600", "currencyUSD", (0, 0, 6, 4),
          "Estimated from the price table."),
     stat("USD in the last 24 h", "sum(increase(llm_gateway_cost_usd_total[24h]))", "currencyUSD", (6, 0, 6, 4)),
-    stat("Cache savings USD / hour", f"sum(rate(llm_gateway_cache_saved_usd_total[{RI}])) * 3600", "currencyUSD", (12, 0, 6, 4)),
-    stat("Cache hit ratio", f'sum(rate(llm_gateway_cache_lookups_total{{result="hit"}}[{RI}])) / '
-                            f'clamp_min(sum(rate(llm_gateway_cache_lookups_total[{RI}])), 1e-9)', "percentunit", (18, 0, 6, 4)),
+    stat("Cache savings USD / hour", f"(sum(rate(llm_gateway_cache_saved_usd_total[{RI}])) or vector(0)) * 3600",
+         "currencyUSD", (12, 0, 6, 4)),
+    stat("Cache hit ratio", f'(sum(rate(llm_gateway_cache_lookups_total{{result="hit"}}[{RI}])) or vector(0)) / '
+                            f'clamp_min(sum(rate(llm_gateway_cache_lookups_total[{RI}])), 1e-9)', "percentunit", (18, 0, 6, 4),
+         "No data while the response cache is off (it is opt-in)."),
     ts("USD / hour by model", [(f"sum by (provider, model) (rate(llm_gateway_cost_usd_total[{RI}])) * 3600",
                                 "{{provider}}/{{model}}")], "currencyUSD", (0, 4, 12, 8)),
     ts("USD / hour by key", [(f"sum by (key_id) (rate(llm_gateway_cost_usd_total[{RI}])) * 3600", "{{key_id}}")],
