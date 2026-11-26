@@ -14,8 +14,12 @@ metadata:
   labels:
     {{- include "llm-gateway.devLabels" (list $ $name) | nindent 4 }}
 type: Opaque
-stringData:
-  password: {{ $password | quote }}
+# data, not stringData: Argo CD ignores /data on this Secret (it renders charts
+# offline, where lookup finds nothing, so the password is new on every render).
+# With stringData the ignore applied only to the diff: every sync still sent
+# the new password, after Postgres had been initialized with the first one.
+data:
+  password: {{ $password | b64enc | quote }}
 ---
 apiVersion: apps/v1
 kind: Deployment
