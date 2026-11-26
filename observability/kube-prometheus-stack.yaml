@@ -1,0 +1,49 @@
+# kube-prometheus-stack on the local kind cluster (make observability-up):
+# Prometheus Operator, Prometheus, Alertmanager, Grafana, kube-state-metrics
+# and node-exporter. Small on purpose: one replica each, 2 days of data, no
+# persistent volumes.
+prometheus:
+  prometheusSpec:
+    retention: 2d
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    # Pick up ServiceMonitors and PrometheusRules from every namespace, not only
+    # objects labeled for this Helm release (the gateway chart makes its own).
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    resources:
+      requests: {cpu: 100m, memory: 400Mi}
+
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+
+grafana:
+  admin:
+    existingSecret: grafana-admin   # random password, made by scripts/observability/up.sh
+    userKey: admin-user
+    passwordKey: admin-password
+  defaultDashboardsEnabled: false   # only the gateway's dashboards
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+  additionalDataSources:
+    - name: Tempo
+      type: tempo
+      uid: tempo
+      url: http://tempo.observability:3200
+      access: proxy
+  resources:
+    requests: {cpu: 20m, memory: 128Mi}
+
+# kind's control-plane components do not expose metrics to other pods; their
+# targets would only be "down" and fire alerts.
+kubeEtcd: {enabled: false}
+kubeControllerManager: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeProxy: {enabled: false}

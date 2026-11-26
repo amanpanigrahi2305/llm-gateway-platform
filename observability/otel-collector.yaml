@@ -1,0 +1,37 @@
+# OpenTelemetry Collector on the local kind cluster: receives the gateway's
+# spans over OTLP/HTTP (otel-collector.observability:4318), batches them and
+# sends them to Tempo. Apps talk to the collector, not to Tempo, so the backend
+# can change without touching the apps.
+mode: deployment
+replicaCount: 1
+fullnameOverride: otel-collector
+image:
+  repository: otel/opentelemetry-collector-contrib
+resources:
+  requests: {cpu: 20m, memory: 64Mi}
+  limits: {memory: 256Mi}
+config:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: "${env:MY_POD_IP}:4318"
+        grpc:
+          endpoint: "${env:MY_POD_IP}:4317"
+  processors:
+    memory_limiter:
+      check_interval: 1s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+    batch: {}
+  exporters:
+    otlp/tempo:
+      endpoint: tempo.observability:4317
+      tls:
+        insecure: true   # inside the cluster only
+  service:
+    pipelines:
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [otlp/tempo]

@@ -1,0 +1,14 @@
+# Grafana Tempo (single binary) on the local kind cluster: stores traces for
+# 24 hours on local disk, no persistent volume. The OpenTelemetry Collector
+# sends spans to it over OTLP/gRPC; Grafana reads them on port 3200.
+tempo:
+  retention: 24h
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+  resources:
+    requests: {cpu: 20m, memory: 64Mi}
+persistence:
+  enabled: false

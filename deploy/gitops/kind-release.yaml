@@ -28,3 +28,17 @@ config:
     mock-flaky: {type: mock, base_url: "http://llm-gateway-mock-flaky:9090/v1", ttft_timeout: 5s}
   prices:
     "mock-flaky/mock-1": {input_per_million: 1.00, output_per_million: 2.00}
+  # So every dashboard panel has something to show on kind: the response cache
+  # (temperature-0 requests only) and budgets high enough never to block tests.
+  cache: {enabled: true}
+  policies:
+    default: {daily_usd: 1000, monthly_usd: 10000}
+
+# Monitoring from scripts/observability/up.sh (installed by make gitops-up):
+# Prometheus scrapes the gateway, Grafana loads its dashboards, and traces go
+# to the OpenTelemetry Collector, then to Tempo.
+metrics:
+  serviceMonitor: {enabled: true}
+  dashboards: {enabled: true}
+tracing:
+  otlpEndpoint: http://otel-collector.observability:4318

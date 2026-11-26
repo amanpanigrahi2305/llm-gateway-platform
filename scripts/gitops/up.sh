@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # GitOps on the local kind cluster (after make kind-up):
+#   0. the monitoring stack (scripts/observability/up.sh): the release turns on
+#      a ServiceMonitor and dashboards, which need its CRDs and Grafana
 #   1. Argo CD and Argo Rollouts, pinned versions
 #   2. an in-cluster git server (Gitea) with this repo pushed to it, and a
 #      push webhook so Argo CD syncs right after each push
@@ -17,6 +19,9 @@ wait_for() { # namespace kind/name...
   local ns=$1; shift
   for r in "$@"; do kubectl -n "$ns" rollout status "$r" --timeout=300s >/dev/null; done
 }
+
+echo "== monitoring (Prometheus, Grafana, Tempo, OpenTelemetry Collector)"
+scripts/observability/up.sh
 
 echo "== Argo CD $ARGOCD_VERSION and Argo Rollouts $ROLLOUTS_VERSION"
 kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f - >/dev/null
