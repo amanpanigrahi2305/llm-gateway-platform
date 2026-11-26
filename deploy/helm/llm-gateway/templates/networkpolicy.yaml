@@ -1,6 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
-# Gateway pods accept connections only on their HTTP port, and only from
-# networkPolicy.ingressFrom when it is set.
+# Gateway pods accept connections only on their HTTP port (from
+# networkPolicy.ingressFrom when it is set) and on their metrics port (from
+# networkPolicy.metricsFrom: by default, pods in the cluster).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -17,6 +18,13 @@ spec:
         - port: http
           protocol: TCP
       {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    - ports:
+        - port: metrics
+          protocol: TCP
+      {{- with .Values.networkPolicy.metricsFrom }}
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}

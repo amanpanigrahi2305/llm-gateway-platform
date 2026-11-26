@@ -92,14 +92,18 @@ topologySpread:
   maxSkew: 1
   whenUnsatisfiable: DoNotSchedule
 
-# Only the HTTP port of the gateway pods accepts connections. ingressFrom
-# limits who may connect (NetworkPolicy peers); empty means anyone in or outside
-# the cluster. Egress is not limited: provider APIs have changing IP addresses,
-# which plain NetworkPolicies cannot follow.
+# Only the HTTP port and the metrics port of the gateway pods accept
+# connections. ingressFrom limits who may reach the HTTP port (NetworkPolicy
+# peers); empty means anyone in or outside the cluster. metricsFrom limits the
+# metrics port; the default is any pod in the cluster (not outside traffic).
+# Egress is not limited: provider APIs have changing IP addresses, which plain
+# NetworkPolicies cannot follow.
 networkPolicy:
   enabled: true
   ingressFrom: []
 #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}
+  metricsFrom:
+    - namespaceSelector: {}
 
 podAnnotations: {}
 podLabels: {}
@@ -129,8 +133,18 @@ config:
     default: {}
   keys: []
 
-# Prometheus Operator objects. They need its CRDs in the cluster.
+# OpenTelemetry traces: set the collector's OTLP/HTTP address (for example
+# http://otel-collector.observability:4318) to turn tracing on.
+tracing:
+  otlpEndpoint: ""
+  sampleRatio: 1.0
+
+# Prometheus metrics on their own port, behind a ClusterIP-only Service
+# (<release>-metrics), so they are never exposed through the API's Service or
+# load balancer. The ServiceMonitor, PrometheusRule and dashboards need the
+# Prometheus Operator / Grafana sidecar (for example kube-prometheus-stack).
 metrics:
+  port: 9464
   serviceMonitor:
     enabled: false
     interval: 15s
@@ -139,6 +153,10 @@ metrics:
     enabled: false
     labels: {}
     groups: []
+  dashboards:
+    enabled: false
+    label: grafana_dashboard   # the Grafana sidecar loads ConfigMaps with this label
+    labelValue: "1"
 
 # Dev-only extras for kind and CI. Not for production: they keep no data
 # across restarts. In production use managed Redis and Postgres.

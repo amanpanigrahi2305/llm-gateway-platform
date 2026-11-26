@@ -18,4 +18,4 @@ metadata:
 immutable: true
 data:
   config.yaml: |
-    {{- toYaml .Values.config | nindent 4 }}
+    {{- include "llm-gateway.configYAML" . | nindent 4 }}

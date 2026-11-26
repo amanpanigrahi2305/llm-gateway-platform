@@ -1,5 +1,7 @@
 {{- if .Values.metrics.serviceMonitor.enabled }}
-# Tells the Prometheus Operator to scrape the gateway pods.
+# Tells the Prometheus Operator to scrape the gateway pods through the metrics
+# Service only (the API and canary Services share the pod labels, so selecting
+# on those would scrape each pod more than once).
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -13,8 +15,11 @@ spec:
   selector:
     matchLabels:
       {{- include "llm-gateway.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: metrics
+  # Keep the revision on every series, so a canary can be told from stable.
+  podTargetLabels: [rollouts-pod-template-hash, pod-template-hash]
   endpoints:
-    - port: http
+    - port: metrics
       path: /metrics
       interval: {{ .Values.metrics.serviceMonitor.interval }}
 {{- end }}

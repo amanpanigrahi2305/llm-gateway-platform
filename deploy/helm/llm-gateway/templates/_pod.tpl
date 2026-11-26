@@ -35,7 +35,13 @@ spec:
       ports:
         - name: http
           containerPort: 8080
+        - name: metrics
+          containerPort: {{ .Values.metrics.port }}
       env:
+        {{- with .Values.tracing.otlpEndpoint }}
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: {{ . | quote }}
+        {{- end }}
         {{- if .Values.dev.redis.enabled }}
         - name: GATEWAY_REDIS_URL
           value: "redis://{{ include "llm-gateway.fullname" . }}-redis:6379/0"

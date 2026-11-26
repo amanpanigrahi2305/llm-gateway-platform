@@ -1,0 +1,16 @@
+{{- if .Values.metrics.dashboards.enabled }}
+{{- /* One ConfigMap per dashboard in dashboards/; Grafana's sidecar loads them. */}}
+{{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "llm-gateway.fullname" $ }}-dashboard-{{ base $path | trimSuffix ".json" }}
+  labels:
+    {{- include "llm-gateway.labels" $ | nindent 4 }}
+    {{ $.Values.metrics.dashboards.label }}: {{ $.Values.metrics.dashboards.labelValue | quote }}
+data:
+  {{ base $path }}: |-
+    {{- $.Files.Get $path | nindent 4 }}
+---
+{{- end }}
+{{- end }}

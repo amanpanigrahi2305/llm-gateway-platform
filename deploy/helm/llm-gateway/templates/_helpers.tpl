@@ -38,9 +38,24 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 
+{{/*
+The gateway config file: .Values.config plus what the chart decides itself:
+server.metrics_addr from metrics.port, and tracing from tracing.otlpEndpoint.
+*/}}
+{{- define "llm-gateway.configYAML" -}}
+{{- $cfg := deepCopy .Values.config -}}
+{{- $server := deepCopy (default (dict) $cfg.server) -}}
+{{- $_ := set $server "metrics_addr" (printf ":%v" .Values.metrics.port) -}}
+{{- $_ := set $cfg "server" $server -}}
+{{- if .Values.tracing.otlpEndpoint -}}
+{{- $_ := set $cfg "tracing" (dict "enabled" true "sample_ratio" .Values.tracing.sampleRatio) -}}
+{{- end -}}
+{{- toYaml $cfg -}}
+{{- end -}}
+
 {{/* The ConfigMap of this config version: the name ends with a hash of the config. */}}
 {{- define "llm-gateway.configName" -}}
-{{- printf "%s-config-%s" (include "llm-gateway.fullname" .) (toYaml .Values.config | sha256sum | trunc 10) -}}
+{{- printf "%s-config-%s" (include "llm-gateway.fullname" .) (include "llm-gateway.configYAML" . | sha256sum | trunc 10) -}}
 {{- end -}}
 
 {{/* The gateway image: by digest when image.digest is set, else by tag. */}}

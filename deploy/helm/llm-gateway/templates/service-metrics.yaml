@@ -1,0 +1,18 @@
+# Metrics only, ClusterIP only: Prometheus scrapes the pods through this
+# Service. It is separate from the API Service, which may be a NodePort or sit
+# behind a load balancer, so /metrics is never exposed outside the cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "llm-gateway.fullname" . }}-metrics
+  labels:
+    {{- include "llm-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "llm-gateway.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
