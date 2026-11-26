@@ -191,16 +191,19 @@ then on, each request needed 1 attempt instead of 3. After the outage ended, the
 probe closed it again. With both mocks down: 502 three times, then 503 in 2 ms.
 
 ### Three timeouts per provider
-**Decision:** connect (5 s, TCP + TLS), time to first token for streams (30 s)
-and total (5 min). The first-token timer is in the router, not in each adapter,
-so it works the same for every provider. When it fires, the try counts as a
-timeout: it is retried or failed over, and if nothing works the client gets 504.
+**Decision:** connect (5 s, TCP + TLS), time to first token (30 s) and total
+(5 min). The first-token timer is in the router, not in each adapter, so it
+works the same for every provider. When it fires, the try counts as a timeout
+(a breaker failure) and the next target takes over at once; if nothing works
+the client gets 504. Since Phase 5 this covers normal requests too: the router
+streams from the provider and joins the chunks (see "Chaos 2" in Phase 5).
 **Why:** a provider that accepts the connection and then sends nothing is the
 worst case. Without a first-token limit, the client waits the full 5 minutes.
 **Trade-off:** models that think before they answer send their first text token
 late. Set `ttft_timeout` above their thinking time, or real answers get cut off.
-**Measured:** with mock-a's first token at 3 s and `ttft_timeout: 1s`, the stream
-was served by mock-b after 2.14 s (two 1 s tries, then mock-b).
+**Measured (Phase 2):** with mock-a's first token at 3 s and `ttft_timeout: 1s`,
+the stream was served by mock-b after 2.14 s (two 1 s tries, then mock-b; since
+Phase 5 a timed-out target is not tried a second time).
 
 ### Rate limits live in Redis
 **Decision:** per-key requests/minute and tokens/minute counters are kept in

@@ -379,11 +379,49 @@ func TestFirstTokenTimeoutFailsOver(t *testing.T) {
 	r, _ := newRouterWith(t, withFirstTokenTimeout("primary", 20*time.Millisecond), primary, &fakeProvider{name: "backup"})
 	start := time.Now()
 	out, err := r.ChatStream(context.Background(), "fast", providers.ChatRequest{}, func(Target, providers.Chunk) error { return nil })
-	if err != nil || out.Target.String() != "backup/model-b" || out.Attempts != 3 {
-		t.Fatalf("err %v, outcome %+v; want 2 timed-out tries on primary, then backup", err, out)
+	if err != nil || out.Target.String() != "backup/model-b" || out.Attempts != 2 || primary.callCount() != 1 {
+		t.Fatalf("err %v, outcome %+v, primary calls %d; want 1 timed-out try on primary (no retry), then backup",
+			err, out, primary.callCount())
 	}
 	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("took %v; the first-token timeout should end each try after 20ms", took)
+		t.Errorf("took %v; the first-token timeout should end the try after 20ms", took)
+	}
+}
+
+// Normal (non-streaming) requests get the first-token timeout too.
+func TestChatFirstTokenTimeoutFailsOver(t *testing.T) {
+	primary := &fakeProvider{name: "primary", hang: true}
+	r, _ := newRouterWith(t, withFirstTokenTimeout("primary", 20*time.Millisecond), primary, &fakeProvider{name: "backup"})
+	start := time.Now()
+	resp, out, err := r.Chat(context.Background(), "fast", providers.ChatRequest{})
+	if err != nil || resp.Content != "from backup" || out.Attempts != 2 {
+		t.Fatalf("resp %v, err %v, outcome %+v; want primary given up after 20ms, then backup", resp, err, out)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("took %v; a hanging provider must not hold a normal request", took)
+	}
+	if r.BreakerStates()["primary"] != Closed {
+		t.Fatal("one timeout opened the breaker; it needs 5 failures in a row")
+	}
+}
+
+func TestChatJoinsChunks(t *testing.T) {
+	primary := &fakeProvider{name: "primary", pause: time.Millisecond}
+	r, _ := newTestRouter(t, primary, &fakeProvider{name: "backup"})
+	resp, _, err := r.Chat(context.Background(), "fast", providers.ChatRequest{})
+	if err != nil || resp.Content != "from primary again" {
+		t.Fatalf("resp %+v, err %v; want both chunks joined", resp, err)
+	}
+}
+
+// A normal request can still fail over after chunks arrived: the client has
+// seen nothing yet.
+func TestChatRetriesAfterChunks(t *testing.T) {
+	primary := &fakeProvider{name: "primary", midStream: upstream(502)}
+	r, _ := newTestRouter(t, primary, &fakeProvider{name: "backup"})
+	resp, out, err := r.Chat(context.Background(), "fast", providers.ChatRequest{})
+	if err != nil || resp.Content != "from backup" || out.Attempts != 3 {
+		t.Fatalf("resp %v, err %v, outcome %+v; want 2 tries on primary, then backup", resp, err, out)
 	}
 }
 

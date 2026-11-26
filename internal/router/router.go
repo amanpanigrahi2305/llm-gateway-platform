@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -134,13 +135,37 @@ func (r *Router) Resolve(alias string) ([]Target, error) {
 }
 
 // Chat sends a normal request, with retries and failover.
+//
+// The provider is called in streaming mode and the chunks are joined into one
+// answer, so the first-token timeout protects normal requests too: a provider
+// that sends nothing is given up on after ttft_timeout, not after the total
+// timeout (5 minutes by default). Found by chaos/02-provider-slow.sh: with a
+// non-streaming upstream call, every request waited for a slow provider and
+// nothing failed over. The client gets nothing before the whole answer is in,
+// so a failed try can always be retried or failed over, even after chunks
+// arrived.
 func (r *Router) Chat(ctx context.Context, alias string, req providers.ChatRequest) (*providers.ChatResponse, Outcome, error) {
 	var resp *providers.ChatResponse
 	out, err := r.run(ctx, alias, func(ctx context.Context, t Target) (bool, error) {
 		req.Model = t.Model
-		var err error
-		resp, err = t.Provider.Chat(ctx, req)
-		return false, err
+		var text strings.Builder
+		got := &providers.ChatResponse{}
+		_, err := r.streamOnce(ctx, t, req, func(_ Target, c providers.Chunk) error {
+			text.WriteString(c.Content)
+			if c.FinishReason != "" {
+				got.FinishReason = c.FinishReason
+			}
+			if c.Usage != nil {
+				got.Usage = c.Usage // adapters report usage once, in the last chunk
+			}
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		got.Content = text.String()
+		resp = got
+		return false, nil
 	})
 	return resp, out, err
 }
@@ -287,6 +312,11 @@ func (r *Router) run(ctx context.Context, alias string, attempt attemptFunc) (Ou
 				return out, err
 			case skip:
 				break tries // no retry: go to the next target
+			}
+			if errors.Is(err, ErrFirstTokenTimeout) {
+				// A provider this slow is likely as slow on the next try: go
+				// to the next target now (still counted against the breaker).
+				break tries
 			}
 		}
 	}

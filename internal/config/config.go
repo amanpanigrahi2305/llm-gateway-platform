@@ -123,7 +123,7 @@ type Provider struct {
 	BaseURL        string        `yaml:"base_url"`
 	APIKeyEnv      string        `yaml:"api_key_env"`     // name of the env var that holds the key, never the key
 	ConnectTimeout time.Duration `yaml:"connect_timeout"` // TCP connect and TLS handshake
-	TTFTTimeout    time.Duration `yaml:"ttft_timeout"`    // streaming: longest wait for the first token
+	TTFTTimeout    time.Duration `yaml:"ttft_timeout"`    // longest wait for the first token (normal requests are streamed upstream too)
 	Timeout        time.Duration `yaml:"timeout"`         // total time for one upstream call
 	Region         string        `yaml:"region"`          // AWS region (bedrock only)
 }

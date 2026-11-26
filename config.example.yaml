@@ -11,7 +11,7 @@ server:
 
 # Timeouts per provider (defaults shown on mock):
 #   connect_timeout  TCP connect + TLS handshake           (default 5s)
-#   ttft_timeout     streaming: wait for the first token    (default 30s)
+#   ttft_timeout     wait for the first token, every request (default 30s)
 #                    raise it for models that think a long time before answering
 #   timeout          the whole call                         (default 5m)
 providers:

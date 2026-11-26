@@ -54,12 +54,18 @@ func (f *fakeProvider) Chat(_ context.Context, req providers.ChatRequest) (*prov
 	return f.resp, nil
 }
 
+// ChatStream sends chunks; a test that set only resp gets it as one chunk (the
+// router streams from providers for normal requests too).
 func (f *fakeProvider) ChatStream(_ context.Context, req providers.ChatRequest, emit func(providers.Chunk) error) error {
 	f.got = req
 	if f.err != nil {
 		return f.err
 	}
-	for _, c := range f.chunks {
+	chunks := f.chunks
+	if chunks == nil && f.resp != nil {
+		chunks = []providers.Chunk{{Content: f.resp.Content, FinishReason: f.resp.FinishReason, Usage: f.resp.Usage}}
+	}
+	for _, c := range chunks {
 		if err := emit(c); err != nil {
 			return err
 		}
