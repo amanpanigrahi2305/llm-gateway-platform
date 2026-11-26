@@ -28,6 +28,7 @@ import (
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/metrics"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/providers"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/router"
+	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/telemetry"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/usage"
 )
 
@@ -93,11 +94,25 @@ func serve(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	// Log lines written inside a traced request carry its trace_id and span_id.
+	log := slog.New(telemetry.LogHandler{Handler: slog.NewJSONHandler(os.Stdout, nil)})
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
+	}
+	if cfg.Tracing.Enabled {
+		stopTracing, err := telemetry.Setup(context.Background(), version, cfg.Tracing.SampleRatio)
+		if err != nil {
+			return fmt.Errorf("tracing: %w", err)
+		}
+		defer func() { // flush the last spans
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = stopTracing(ctx)
+		}()
+		log.Info("tracing is on", "sample_ratio", cfg.Tracing.SampleRatio,
+			"otlp_endpoint", envOr("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318 (default)"))
 	}
 	provs := make(map[string]providers.Provider, len(cfg.Providers))
 	ttft := make(map[string]time.Duration, len(cfg.Providers))

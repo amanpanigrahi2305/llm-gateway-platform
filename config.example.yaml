@@ -96,6 +96,13 @@ cache:
   ttl: 5m
   max_entries: 1000
 
+# OpenTelemetry traces (OTLP over HTTP). The collector address comes from the
+# standard OTEL_EXPORTER_OTLP_ENDPOINT env var (default http://localhost:4318).
+# Spans carry models, tokens, statuses and timings, never prompt or answer text.
+tracing:
+  enabled: false
+  sample_ratio: 1.0       # share of new traces kept; lower it under heavy traffic
+
 # Client keys. Run `gateway gen-key`, give the key to the client, paste the hash here.
 keys:
   - id: dev

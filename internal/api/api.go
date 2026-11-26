@@ -129,8 +129,9 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*auth.Key
 }
 
 // logRecord writes the usage record to the log and queues it for the ledger.
-func (s *Server) logRecord(rec usage.Record) {
-	s.log.LogAttrs(context.Background(), slog.LevelInfo, "request", rec.Attrs()...)
+func (s *Server) logRecord(ctx context.Context, rec usage.Record) {
+	// ctx holds the request's span, so the log line carries its trace_id.
+	s.log.LogAttrs(ctx, slog.LevelInfo, "request", rec.Attrs()...)
 	if s.ledger != nil {
 		s.ledger.Write(rec) // never blocks
 	}

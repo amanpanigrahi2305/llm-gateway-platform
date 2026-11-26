@@ -38,6 +38,14 @@ type Config struct {
 	Policies    map[string]Policy   `yaml:"policies"` // limit policies; each key names one
 	Cache       Cache               `yaml:"cache"`
 	Ledger      Ledger              `yaml:"ledger"`
+	Tracing     Tracing             `yaml:"tracing"`
+}
+
+// Tracing turns on OpenTelemetry traces. The collector endpoint comes from the
+// standard OTEL_EXPORTER_OTLP_ENDPOINT environment variable (OTLP over HTTP).
+type Tracing struct {
+	Enabled     bool    `yaml:"enabled"`
+	SampleRatio float64 `yaml:"sample_ratio"` // share of new traces kept, (0, 1]; default 1
 }
 
 // Ledger configures the Postgres usage ledger: one row per request,
@@ -232,6 +240,9 @@ func (c *Config) setDefaults() {
 	if c.Limits.OnStoreError == "" {
 		c.Limits.OnStoreError = FailOpen
 	}
+	if c.Tracing.SampleRatio == 0 {
+		c.Tracing.SampleRatio = 1
+	}
 	if c.Cache.TTL == 0 {
 		c.Cache.TTL = 5 * time.Minute
 	}
@@ -258,6 +269,9 @@ func (c *Config) validate() []string {
 
 	if c.Server.ShutdownTimeout < 0 || c.Server.DrainDelay < 0 {
 		add("server: shutdown_timeout and drain_delay must not be negative")
+	}
+	if c.Tracing.SampleRatio < 0 || c.Tracing.SampleRatio > 1 {
+		add("tracing: sample_ratio must be between 0 and 1")
 	}
 	if r := c.Reliability; r.MaxAttempts < 1 || r.MaxAttempts > 10 {
 		add("reliability: max_attempts must be between 1 and 10")

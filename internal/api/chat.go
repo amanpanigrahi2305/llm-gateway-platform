@@ -10,14 +10,24 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/auth"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/cache"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/providers"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/router"
+	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/telemetry"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/usage"
 )
 
 const maxBodyBytes = 8 << 20 // 8 MiB is plenty for text prompts
+
+// tracer is the global OpenTelemetry tracer (a no-op until tracing is set up).
+var tracer = otel.Tracer("github.com/amanpanigrahi2305/llm-gateway-platform/internal/api")
 
 // chatRequest is the OpenAI request body. Unknown fields are ignored.
 type chatRequest struct {
@@ -142,10 +152,22 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := usage.Record{Time: start, RequestID: newRequestID()}
 	w.Header().Set("X-Request-Id", rec.RequestID)
+
+	// One server span per request, continuing the caller's trace when it sends
+	// a traceparent header. Renamed "chat {alias}" once the alias is known.
+	ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+	ctx, span := tracer.Start(ctx, "chat", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(
+		attribute.String("http.request.method", r.Method),
+		attribute.String("http.route", "/v1/chat/completions"),
+		attribute.String(telemetry.GenAIOperation, "chat"),
+	))
+	r = r.WithContext(ctx)
+
 	defer func() {
 		elapsed := time.Since(start)
 		rec.LatencyMS = elapsed.Milliseconds()
-		s.logRecord(rec)
+		endSpan(span, rec)
+		s.logRecord(ctx, rec)
 		s.metrics.ObserveRequest(rec, elapsed)
 	}()
 
@@ -370,6 +392,43 @@ func (s *Server) countUsage(key *auth.Key, rec *usage.Record) {
 		defer cancel()
 		s.limiter.Record(ctx, key.ID, key.Policy, tokens, cost)
 	})
+}
+
+// endSpan puts the usage record's facts on the request span and ends it. Only
+// metadata: no prompt or answer text.
+func endSpan(span trace.Span, rec usage.Record) {
+	if rec.Alias != "" {
+		span.SetName("chat " + rec.Alias)
+	}
+	span.SetAttributes(
+		attribute.Int(telemetry.HTTPStatus, rec.Status),
+		attribute.String(telemetry.GenAIRequestModel, rec.Alias),
+		attribute.String("llm_gateway.request_id", rec.RequestID),
+		attribute.String("llm_gateway.key_id", rec.KeyID),
+		attribute.Bool("llm_gateway.stream", rec.Stream),
+		attribute.Bool("llm_gateway.cache_hit", rec.CacheHit),
+		attribute.Int("llm_gateway.attempts", rec.Attempts),
+		attribute.Int("llm_gateway.failovers", rec.Failovers),
+	)
+	if rec.Provider != "" {
+		span.SetAttributes(
+			attribute.String(telemetry.GenAIProvider, rec.Provider),
+			attribute.String(telemetry.GenAIResponseModel, rec.Model),
+			attribute.Int(telemetry.GenAIInputTokens, rec.PromptTokens),
+			attribute.Int(telemetry.GenAIOutputTokens, rec.CompletionTokens),
+			attribute.Float64("llm_gateway.cost_usd", rec.CostUSD),
+		)
+	}
+	if rec.Stream && rec.TTFTMS > 0 {
+		span.SetAttributes(attribute.Int64("llm_gateway.ttft_ms", rec.TTFTMS))
+	}
+	if rec.ErrorType != "" {
+		span.SetAttributes(attribute.String(telemetry.ErrorType, rec.ErrorType))
+	}
+	if rec.Status >= 500 {
+		span.SetStatus(codes.Error, rec.ErrorType)
+	}
+	span.End()
 }
 
 // setOutcome records which target served the request and how many tries it took.

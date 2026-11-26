@@ -13,9 +13,18 @@ import (
 	"slices"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/config"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/providers"
+	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/telemetry"
 )
+
+// tracer is the global OpenTelemetry tracer (a no-op until tracing is set up).
+var tracer = otel.Tracer("github.com/amanpanigrahi2305/llm-gateway-platform/internal/router")
 
 var (
 	// ErrUnknownAlias means the client asked for a model alias that is not configured.
@@ -165,12 +174,41 @@ func (r *Router) streamOnce(ctx context.Context, t Target, req providers.ChatReq
 			if timer != nil {
 				timer.Stop()
 			}
+			trace.SpanFromContext(ctx).AddEvent("first chunk")
 		}
 		return emit(t, c)
 	})
 	if err != nil && !started && errors.Is(context.Cause(ctx), ErrFirstTokenTimeout) {
 		err = &providers.Error{Provider: t.Provider.Name(),
 			Message: fmt.Sprintf("no first token within %s", limit), Err: ErrFirstTokenTimeout}
+	}
+	return started, err
+}
+
+// tracedAttempt runs one provider call inside a client span named
+// "chat {model}" with GenAI attributes. On failure the span gets the upstream
+// HTTP status and an error class, never the error text (it can echo the prompt).
+func (r *Router) tracedAttempt(ctx context.Context, attempt attemptFunc, t Target, try, index int) (bool, error) {
+	ctx, span := tracer.Start(ctx, "chat "+t.Model, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(
+		attribute.String(telemetry.GenAIOperation, "chat"),
+		attribute.String(telemetry.GenAIProvider, t.Provider.Name()),
+		attribute.String(telemetry.GenAIRequestModel, t.Model),
+		attribute.Int("llm_gateway.attempt", try),
+		attribute.Int("llm_gateway.target_index", index),
+	))
+	defer span.End()
+	started, err := attempt(ctx, t)
+	if err != nil {
+		var pe *providers.Error
+		if errors.As(err, &pe) && pe.Status != 0 {
+			span.SetAttributes(attribute.Int(telemetry.HTTPStatus, pe.Status))
+		}
+		class := map[action]string{retry: "temporary", skip: "target_unusable", stop: "request_rejected"}[classify(err)]
+		if errors.Is(err, context.DeadlineExceeded) {
+			class = "timeout"
+		}
+		span.SetAttributes(attribute.String(telemetry.ErrorType, class), attribute.Bool("llm_gateway.stream_started", started))
+		span.SetStatus(codes.Error, class)
 	}
 	return started, err
 }
@@ -189,22 +227,28 @@ func (r *Router) run(ctx context.Context, alias string, attempt attemptFunc) (Ou
 	}
 	var out Outcome
 	var lastErr error
+	reqSpan := trace.SpanFromContext(ctx) // the request's span (events go here)
 	for i, t := range targets {
-		b := r.breakers[t.Provider.Name()]
+		name := t.Provider.Name()
+		b := r.breakers[name]
 	tries:
 		for try := 1; try <= r.opts.MaxAttempts; try++ {
 			if try > 1 {
-				if err := r.sleep(ctx, r.backoff(try-1)); err != nil {
+				wait := r.backoff(try - 1)
+				reqSpan.AddEvent("retry backoff", trace.WithAttributes(
+					attribute.String(telemetry.GenAIProvider, name), attribute.Int64("llm_gateway.backoff_ms", wait.Milliseconds())))
+				if err := r.sleep(ctx, wait); err != nil {
 					return out, err // the client left during the wait
 				}
 			}
 			if !b.Allow() {
+				reqSpan.AddEvent("target skipped: circuit breaker open", trace.WithAttributes(attribute.String(telemetry.GenAIProvider, name)))
 				break // breaker open: go to the next target
 			}
 			out.Target, out.Failovers = t, i
 			out.Attempts++
 			callStart := time.Now()
-			started, err := attempt(ctx, t)
+			started, err := r.tracedAttempt(ctx, attempt, t, try, i)
 			out.Upstream += time.Since(callStart)
 			if err == nil {
 				b.Success()

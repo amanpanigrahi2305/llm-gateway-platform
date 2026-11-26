@@ -24,6 +24,7 @@ import (
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/metrics"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/providers"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/router"
+	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/telemetry"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/usage"
 )
 
@@ -103,7 +104,7 @@ func newTestAPIWithStore(t *testing.T, fp *fakeProvider, store limits.Store, fai
 		"fake/model-y": {InputPerMillion: 0, OutputPerMillion: 0},
 	}
 	var logs bytes.Buffer
-	log := slog.New(slog.NewJSONHandler(&logs, nil))
+	log := slog.New(telemetry.LogHandler{Handler: slog.NewJSONHandler(&logs, nil)})
 	srv := New(Deps{Router: rt, Keys: keys, Prices: prices, Limiter: limits.New(store, policies, failOpen, log),
 		Cache: cache.New(time.Minute, 100), Log: log})
 	srv.SetReady(true)
