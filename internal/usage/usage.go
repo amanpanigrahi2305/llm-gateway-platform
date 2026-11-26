@@ -57,7 +57,8 @@ type Record struct {
 	Attempts         int // upstream calls, retries included
 	Failovers        int // targets passed over (0 = the first target answered)
 	CacheHit         bool
-	SavedUSD         float64 // cache hit: what the upstream call would have cost
+	SavedUSD         float64       // cache hit: what the upstream call would have cost
+	Upstream         time.Duration // time inside provider calls; latency minus this is gateway overhead
 }
 
 // Attrs returns the record as flat log fields.
@@ -83,5 +84,6 @@ func (r Record) Attrs() []slog.Attr {
 		slog.Int("failovers", r.Failovers),
 		slog.Bool("cache_hit", r.CacheHit),
 		slog.Float64("saved_usd", r.SavedUSD),
+		slog.Int64("upstream_ms", r.Upstream.Milliseconds()),
 	}
 }

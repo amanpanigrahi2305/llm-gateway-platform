@@ -46,13 +46,17 @@ type Options struct {
 	// FirstTokenTimeout is, per provider name, the longest wait for the first
 	// chunk of a stream. 0 or missing means no limit.
 	FirstTokenTimeout map[string]time.Duration
+	// OnBreakerChange, when set, is called on every breaker state change (for
+	// metrics). It must not block.
+	OnBreakerChange func(provider string, from, to State)
 }
 
 // Outcome tells the caller what the router did, for the usage record.
 type Outcome struct {
-	Target    Target // the target that answered, or the last one tried
-	Attempts  int    // upstream calls made, retries included
-	Failovers int    // targets passed over before the last one tried
+	Target    Target        // the target that answered, or the last one tried
+	Attempts  int           // upstream calls made, retries included
+	Failovers int           // targets passed over before the last one tried
+	Upstream  time.Duration // time spent inside provider calls (the rest is gateway overhead)
 }
 
 // Router resolves aliases and sends requests to their targets.
@@ -78,6 +82,9 @@ func New(aliases map[string][]string, provs map[string]providers.Provider, opts 
 		r.breakers[name] = NewBreaker(opts.Breaker, func(from, to State) {
 			if opts.Log != nil {
 				opts.Log.Warn("circuit breaker state changed", "provider", name, "from", from.String(), "to", to.String())
+			}
+			if opts.OnBreakerChange != nil {
+				opts.OnBreakerChange(name, from, to)
 			}
 		})
 	}
@@ -196,7 +203,9 @@ func (r *Router) run(ctx context.Context, alias string, attempt attemptFunc) (Ou
 			}
 			out.Target, out.Failovers = t, i
 			out.Attempts++
+			callStart := time.Now()
 			started, err := attempt(ctx, t)
+			out.Upstream += time.Since(callStart)
 			if err == nil {
 				b.Success()
 				return out, nil

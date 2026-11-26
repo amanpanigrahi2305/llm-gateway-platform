@@ -21,6 +21,7 @@ import (
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/cache"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/config"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/limits"
+	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/metrics"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/providers"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/router"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/usage"
@@ -540,6 +541,41 @@ func TestLimitStoreDown(t *testing.T) {
 	rr := closed.call("POST", "/v1/chat/completions", tightKey, hiBody)
 	if rr.Code != 503 || get(decodeJSON(t, rr.Body.String()), "error", "code") != "limit_store_unavailable" {
 		t.Errorf("fail-closed: status %d, body %s; want 503 limit_store_unavailable", rr.Code, rr.Body)
+	}
+}
+
+// The API feeds the metrics: a served request, a refused one and a rate-limited one.
+func TestRequestsShowUpInMetrics(t *testing.T) {
+	fp := &fakeProvider{resp: &providers.ChatResponse{Content: "Hello!", FinishReason: "stop",
+		Usage: &providers.Usage{PromptTokens: 7, CompletionTokens: 3}}}
+	a := newTestAPI(t, fp)
+	m := metrics.New("test", []string{"fast", "other"})
+	a.srv.metrics = m
+	a.h = a.srv.Handler()
+
+	body := `{"model":"fast","messages":[{"role":"user","content":"hi"}]}`
+	if rr := a.call("POST", "/v1/chat/completions", devKey, body); rr.Code != 200 {
+		t.Fatalf("status %d", rr.Code)
+	}
+	a.call("POST", "/v1/chat/completions", "", body) // no key: 401
+	for range 3 {
+		a.call("POST", "/v1/chat/completions", tightKey, body) // the third is over 2/minute
+	}
+
+	rr := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rr, httptest.NewRequest("GET", "/metrics", nil))
+	out := rr.Body.String()
+	for _, want := range []string{
+		`llm_gateway_requests_total{alias="fast",provider="fake",status="200",stream="false"} 3`,
+		`llm_gateway_requests_total{alias="",provider="",status="401",stream="false"} 1`,
+		`llm_gateway_requests_total{alias="fast",provider="",status="429",stream="false"} 1`,
+		`llm_gateway_rate_limited_total{key_id="tight",reason="` + limits.ReasonRequests + `"} 1`,
+		`llm_gateway_tokens_total{direction="input",model="model-x",provider="fake"} 21`,
+		`llm_gateway_in_flight_requests 0`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics missing %q", want)
+		}
 	}
 }
 

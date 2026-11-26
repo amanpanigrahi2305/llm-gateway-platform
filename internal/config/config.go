@@ -100,7 +100,14 @@ type Server struct {
 	// MaxConnectionAge asks clients to reconnect once a keep-alive connection is
 	// this old (±10%), so new pods get traffic. Default 30s; negative turns it off.
 	MaxConnectionAge time.Duration `yaml:"max_connection_age"`
+	// MetricsAddr is where GET /metrics (Prometheus) listens, on its own port so
+	// it is never exposed through the API's load balancer. Default ":9464";
+	// "off" turns metrics off.
+	MetricsAddr string `yaml:"metrics_addr"`
 }
+
+// MetricsOff as server.metrics_addr turns the metrics server off.
+const MetricsOff = "off"
 
 // Provider is one upstream LLM API.
 type Provider struct {
@@ -181,6 +188,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.Server.MaxConnectionAge == 0 {
 		c.Server.MaxConnectionAge = 30 * time.Second
+	}
+	if c.Server.MetricsAddr == "" {
+		c.Server.MetricsAddr = ":9464"
 	}
 	for name, p := range c.Providers {
 		if p.BaseURL == "" {

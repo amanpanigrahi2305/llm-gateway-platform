@@ -114,6 +114,31 @@ func newRouterWith(t *testing.T, o Options, primary, backup *fakeProvider) (*Rou
 	return r, &slept
 }
 
+func TestBreakerHookAndUpstreamTime(t *testing.T) {
+	type change struct {
+		provider string
+		from, to State
+	}
+	var changes []change
+	o := opts
+	o.Breaker.Failures = 1
+	o.OnBreakerChange = func(p string, from, to State) { changes = append(changes, change{p, from, to}) }
+	primary := &fakeProvider{name: "primary", errs: []error{upstream(500)}}
+	backup := &fakeProvider{name: "backup", beforeCall: func() { time.Sleep(3 * time.Millisecond) }}
+	r, _ := newRouterWith(t, o, primary, backup)
+
+	_, out, err := r.Chat(t.Context(), "fast", providers.ChatRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 1 || changes[0] != (change{"primary", Closed, Open}) {
+		t.Errorf("breaker changes = %+v; want primary closed -> open", changes)
+	}
+	if out.Upstream < 3*time.Millisecond {
+		t.Errorf("upstream time = %v; want at least the backup's 3 ms", out.Upstream)
+	}
+}
+
 func TestResolveKeepsOrder(t *testing.T) {
 	r, _ := newTestRouter(t, &fakeProvider{name: "primary"}, &fakeProvider{name: "backup"})
 	targets, err := r.Resolve("fast")

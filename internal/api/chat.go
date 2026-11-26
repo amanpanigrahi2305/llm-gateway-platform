@@ -143,8 +143,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	rec := usage.Record{Time: start, RequestID: newRequestID()}
 	w.Header().Set("X-Request-Id", rec.RequestID)
 	defer func() {
-		rec.LatencyMS = time.Since(start).Milliseconds()
+		elapsed := time.Since(start)
+		rec.LatencyMS = elapsed.Milliseconds()
 		s.logRecord(rec)
+		s.metrics.ObserveRequest(rec, elapsed)
 	}()
 
 	key, ok := s.authenticate(w, r)
@@ -175,8 +177,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.limiter != nil {
-		if d := s.limiter.Admit(r.Context(), key.ID, key.Policy); !d.Allowed {
+		d := s.limiter.Admit(r.Context(), key.ID, key.Policy)
+		s.metrics.Budget(key.ID, d.Spent)
+		if !d.Allowed {
 			rec.Status, rec.ErrorType = writeLimitError(w, d), d.Reason
+			s.metrics.Limited(key.ID, d.Reason)
 			return
 		}
 		defer s.countUsage(key, &rec)
@@ -201,7 +206,9 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req chatReques
 		cacheKey = cache.Key(rec.KeyID, req.Model, preq) // "" when the request must not be cached
 	}
 	if cacheKey != "" {
-		if e, ok := s.cache.Get(cacheKey); ok {
+		e, ok := s.cache.Get(cacheKey)
+		s.metrics.CacheLookup(ok)
+		if ok {
 			s.serveCached(w, req, e, rec)
 			return
 		}
@@ -368,7 +375,7 @@ func (s *Server) countUsage(key *auth.Key, rec *usage.Record) {
 // setOutcome records which target served the request and how many tries it took.
 // After a stream has started, the header part has no effect (headers are sent).
 func (s *Server) setOutcome(w http.ResponseWriter, rec *usage.Record, out router.Outcome) {
-	rec.Attempts, rec.Failovers = out.Attempts, out.Failovers
+	rec.Attempts, rec.Failovers, rec.Upstream = out.Attempts, out.Failovers, out.Upstream
 	s.setTarget(w, rec, out.Target)
 }
 

@@ -35,6 +35,15 @@ type Decision struct {
 	Reason     string        // which limit was hit, when not allowed
 	Message    string        // a sentence for the client
 	RetryAfter time.Duration // when the client may try again
+	// Spend so far in this UTC day and month, when the key has a budget and
+	// the store answered (for the budget metrics); nil otherwise.
+	Spent *Spent
+}
+
+// Spent is a key's spend so far and its budgets, in USD (0 = no budget).
+type Spent struct {
+	Day, DayLimit     float64
+	Month, MonthLimit float64
 }
 
 // Limiter checks and counts usage per client key.
@@ -105,17 +114,26 @@ func (l *Limiter) Admit(ctx context.Context, keyID, policy string) Decision {
 			return l.storeFailed(err)
 		}
 		l.storeUp()
+		var spent *Spent
+		if p.DailyUSD > 0 || p.MonthlyUSD > 0 {
+			spent = &Spent{Day: float64(used[1]) / 1e9, DayLimit: p.DailyUSD, Month: float64(used[2]) / 1e9, MonthLimit: p.MonthlyUSD}
+		}
+		var d Decision
 		switch {
 		case p.TokensPerMinute > 0 && used[0] >= int64(p.TokensPerMinute):
-			return refuse(ReasonTokens, w.untilMinute,
+			d = refuse(ReasonTokens, w.untilMinute,
 				"rate limit reached: %d tokens per minute for this key", p.TokensPerMinute)
 		case p.DailyUSD > 0 && used[1] >= nanoUSD(p.DailyUSD):
-			return refuse(ReasonDaily, w.untilDay,
+			d = refuse(ReasonDaily, w.untilDay,
 				"daily budget of $%s for this key is used up; it resets at 00:00 UTC", usd(p.DailyUSD))
 		case p.MonthlyUSD > 0 && used[2] >= nanoUSD(p.MonthlyUSD):
-			return refuse(ReasonMonthly, w.untilMonth,
+			d = refuse(ReasonMonthly, w.untilMonth,
 				"monthly budget of $%s for this key is used up; it resets on the 1st (UTC)", usd(p.MonthlyUSD))
+		default:
+			d = Decision{Allowed: true}
 		}
+		d.Spent = spent
+		return d
 	}
 	return Decision{Allowed: true}
 }

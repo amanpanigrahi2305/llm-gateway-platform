@@ -25,6 +25,7 @@ import (
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/cache"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/config"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/limits"
+	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/metrics"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/providers"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/router"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/usage"
@@ -108,6 +109,14 @@ func serve(args []string) error {
 		provs[name] = p
 		ttft[name] = pc.TTFTTimeout
 	}
+	var m *metrics.Metrics // nil (no metrics) when metrics_addr is "off"
+	if cfg.Server.MetricsAddr != config.MetricsOff {
+		aliases := make([]string, 0, len(cfg.Aliases))
+		for a := range cfg.Aliases {
+			aliases = append(aliases, a)
+		}
+		m = metrics.New(version, aliases)
+	}
 	rel := cfg.Reliability
 	rt, err := router.New(cfg.Aliases, provs, router.Options{
 		MaxAttempts: rel.MaxAttempts,
@@ -117,20 +126,28 @@ func serve(args []string) error {
 		Log:         log,
 
 		FirstTokenTimeout: ttft,
+		OnBreakerChange:   m.BreakerChanged,
 	})
 	if err != nil {
 		return err
 	}
+	m.BreakerStates(rt.BreakerStates())
 	limiter, closeStore, err := newLimiter(cfg, log)
 	if err != nil {
 		return err
 	}
 	defer closeStore()
+	if limiter != nil {
+		m.LimitStore(limiter.StoreDown)
+	}
 	ledger, closeLedger, err := newLedger(cfg, log)
 	if err != nil {
 		return err
 	}
 	defer closeLedger() // runs after shutdown(), so the last records are written
+	if ledger != nil {
+		m.Ledger(ledger.Stats)
+	}
 
 	var responseCache *cache.Cache
 	if cfg.Cache.Enabled {
@@ -145,10 +162,30 @@ func serve(args []string) error {
 		Limiter: limiter,
 		Cache:   responseCache,
 		Ledger:  ledger,
+		Metrics: m,
 		Log:     log,
 
 		MaxConnAge: cfg.Server.MaxConnectionAge,
 	})
+
+	// Metrics on their own port, so a public load balancer in front of the API
+	// port never exposes them. Stopped last, so the final values can be scraped.
+	var metricsSrv *http.Server
+	if m != nil {
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", m.Handler())
+		metricsSrv = &http.Server{Addr: cfg.Server.MetricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("metrics server stopped", "addr", cfg.Server.MetricsAddr, "error", err.Error())
+			}
+		}()
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = metricsSrv.Shutdown(ctx)
+		}()
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.Server.Addr,
@@ -166,7 +203,7 @@ func serve(args []string) error {
 	go func() { listenErr <- srv.ListenAndServe() }()
 	apiServer.SetReady(true)
 	log.Info("gateway listening", "version", version, "addr", cfg.Server.Addr, "aliases", rt.Aliases(), "providers", len(provs),
-		"max_connection_age", cfg.Server.MaxConnectionAge.String())
+		"max_connection_age", cfg.Server.MaxConnectionAge.String(), "metrics_addr", cfg.Server.MetricsAddr)
 
 	select {
 	case err := <-listenErr:

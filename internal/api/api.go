@@ -16,6 +16,7 @@ import (
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/auth"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/cache"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/limits"
+	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/metrics"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/router"
 	"github.com/amanpanigrahi2305/llm-gateway-platform/internal/usage"
 )
@@ -25,9 +26,10 @@ type Deps struct {
 	Router  *router.Router
 	Keys    *auth.Store
 	Prices  usage.PriceTable
-	Limiter *limits.Limiter // nil means no rate limits or budgets
-	Cache   *cache.Cache    // nil means no response cache
-	Ledger  *usage.Ledger   // nil means usage records go only to the log
+	Limiter *limits.Limiter  // nil means no rate limits or budgets
+	Cache   *cache.Cache     // nil means no response cache
+	Ledger  *usage.Ledger    // nil means usage records go only to the log
+	Metrics *metrics.Metrics // nil means no metrics
 	Log     *slog.Logger
 	// MaxConnAge asks clients to reconnect once a connection is this old (±10%).
 	// Zero or negative turns it off. Needs ConnContext set on the http.Server.
@@ -42,6 +44,7 @@ type Server struct {
 	limiter    *limits.Limiter
 	cache      *cache.Cache
 	ledger     *usage.Ledger
+	metrics    *metrics.Metrics
 	log        *slog.Logger
 	ready      atomic.Bool
 	bg         sync.WaitGroup // work that runs after the response, such as usage counting
@@ -53,7 +56,7 @@ type Server struct {
 // New returns an API server. It reports not-ready until SetReady(true).
 func New(d Deps) *Server {
 	return &Server{router: d.Router, keys: d.Keys, prices: d.Prices, limiter: d.Limiter, cache: d.Cache,
-		ledger: d.Ledger, log: d.Log, maxConnAge: d.MaxConnAge, now: time.Now, jitter: defaultJitter}
+		ledger: d.Ledger, metrics: d.Metrics, log: d.Log, maxConnAge: d.MaxConnAge, now: time.Now, jitter: defaultJitter}
 }
 
 // Wait blocks until background work started by requests is done. The
@@ -70,7 +73,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("GET /v1/models", s.models)
-	mux.HandleFunc("POST /v1/chat/completions", s.chatCompletions)
+	mux.Handle("POST /v1/chat/completions", s.metrics.InFlight(http.HandlerFunc(s.chatCompletions)))
 	return s.closeOldConns(mux)
 }
 

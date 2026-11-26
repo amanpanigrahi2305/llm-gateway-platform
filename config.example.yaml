@@ -7,6 +7,7 @@ server:
   shutdown_timeout: 30s   # after SIGTERM, open requests and streams get this long to finish
   drain_delay: 0s         # wait this long (while reporting not-ready) before shutdown; ~5s on Kubernetes
   max_connection_age: 30s # ask clients to reconnect after this long (±10%), so new pods get traffic; -1s = off
+  metrics_addr: ":9464"   # Prometheus GET /metrics, on its own port (never behind the public LB); "off" = none
 
 # Timeouts per provider (defaults shown on mock):
 #   connect_timeout  TCP connect + TLS handshake           (default 5s)
