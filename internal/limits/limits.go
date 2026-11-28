@@ -46,6 +46,13 @@ type Spent struct {
 	Month, MonthLimit float64
 }
 
+// StoreBackoff is how long Admit leaves the store alone after a store error:
+// it applies the fail-open or fail-closed rule at once instead. A stuck store
+// then costs one timeout per pod per StoreBackoff, not one per request.
+// Found by chaos/03-redis-down.sh, where a hung Redis added up to 2.7 s to
+// requests until the Redis client's own pool happened to start failing fast.
+const StoreBackoff = time.Second
+
 // Limiter checks and counts usage per client key.
 type Limiter struct {
 	store     Store
@@ -54,6 +61,7 @@ type Limiter struct {
 	log       *slog.Logger
 	now       func() time.Time
 	storeDown atomic.Bool
+	retryAt   atomic.Int64 // Unix nanoseconds; before this, Admit does not call the store
 }
 
 // New returns a Limiter. With failOpen, requests are allowed while the store
@@ -95,6 +103,10 @@ func (l *Limiter) window(keyID string) window {
 // token or USD limit, but the next one is refused.
 func (l *Limiter) Admit(ctx context.Context, keyID, policy string) Decision {
 	p := l.policies[policy]
+	needsStore := p.RequestsPerMinute > 0 || p.TokensPerMinute > 0 || p.DailyUSD > 0 || p.MonthlyUSD > 0
+	if needsStore && l.now().UnixNano() < l.retryAt.Load() {
+		return l.storeDownDecision() // the store failed less than StoreBackoff ago
+	}
 	w := l.window(keyID)
 
 	if p.RequestsPerMinute > 0 {
@@ -161,12 +173,18 @@ func (l *Limiter) Record(ctx context.Context, keyID, policy string, tokens int, 
 	}
 }
 
-// storeFailed applies the fail-open or fail-closed rule and logs only when
-// the store goes down, not once per request.
+// storeFailed applies the fail-open or fail-closed rule, keeps Admit away
+// from the store for StoreBackoff, and logs only when the store goes down,
+// not once per request.
 func (l *Limiter) storeFailed(err error) Decision {
+	l.retryAt.Store(l.now().Add(StoreBackoff).UnixNano())
 	if l.storeDown.CompareAndSwap(false, true) {
 		l.log.Error("limit store is down", "fail_open", l.failOpen, "error", err.Error())
 	}
+	return l.storeDownDecision()
+}
+
+func (l *Limiter) storeDownDecision() Decision {
 	if l.failOpen {
 		return Decision{Allowed: true}
 	}

@@ -134,10 +134,33 @@ func TestStoreDownFailClosed(t *testing.T) {
 	}
 }
 
+// After a store error, Admit leaves the store alone for StoreBackoff, so a
+// stuck store does not add a timeout to every request.
+func TestStoreDownSkipsTheStoreForABit(t *testing.T) {
+	for _, failOpen := range []bool{true, false} {
+		store := &failingStore{}
+		l := newTestLimiter(store, config.Policy{RequestsPerMinute: 5}, failOpen)
+		for range 3 {
+			if d := l.Admit(context.Background(), "dev", "p"); d.Allowed != failOpen {
+				t.Fatalf("failOpen=%v: decision %+v", failOpen, d)
+			}
+		}
+		if store.calls != 1 {
+			t.Fatalf("failOpen=%v: store calls %d within StoreBackoff, want 1", failOpen, store.calls)
+		}
+		l.advance(StoreBackoff)
+		l.Admit(context.Background(), "dev", "p")
+		if store.calls != 2 {
+			t.Fatalf("failOpen=%v: store calls %d after StoreBackoff, want 2 (one retry)", failOpen, store.calls)
+		}
+	}
+}
+
 func TestStoreRecovery(t *testing.T) {
 	l := newTestLimiter(&failingStore{}, config.Policy{RequestsPerMinute: 5}, true)
 	l.Admit(context.Background(), "dev", "p")
 	l.store = NewMemoryStore() // Redis is back
+	l.advance(StoreBackoff)
 	l.Admit(context.Background(), "dev", "p")
 	if l.StoreDown() || !strings.Contains(l.logs.String(), "limit store is back") {
 		t.Errorf("StoreDown %v, logs %q; want recovery logged", l.StoreDown(), l.logs)
