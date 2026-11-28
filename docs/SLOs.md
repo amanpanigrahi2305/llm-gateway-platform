@@ -50,10 +50,21 @@ milliseconds to minutes, depending on the model and the answer length. The
 gateway cannot promise that. It can promise not to make it noticeably slower.
 Total latency and time to first token are still on the dashboards.
 
+**What this SLO does not see: a slow provider.** Time inside provider calls is
+left out on purpose, so a provider that takes 8 s to answer burns no latency
+budget (`chaos/02-provider-slow.md`: overhead p95 stayed at 2.5 ms while users
+waited 8–10 s). That case is handled by the first-token timeout (the request
+fails over, and the breaker opens after 5 timeouts) and alerted by
+`ProviderCircuitOpen`. A provider that is slow but still under its
+`ttft_timeout` is not alerted yet (open item).
+
 **Error budget:** 5% of successful requests may take longer than 50 ms.
 
 **Measured on kind** (`docs/evidence/phase4-observability.md`, 50 requests/s
-against the mock): p95 4.2 ms, p99 9.5 ms: well inside the objective.
+against the mock): p95 4.2 ms, p99 9.5 ms: well inside the objective. One pod
+with a 1-CPU limit stays inside it up to about 400 requests/s (p95 3.5 ms,
+p99 12.2 ms); above that it is CPU-throttled and the p95 can cross 50 ms
+(`docs/evidence/phase5-capacity.md`).
 
 ## Alerts: multi-window burn rates
 
