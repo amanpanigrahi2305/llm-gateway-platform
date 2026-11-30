@@ -61,9 +61,11 @@ fails over, and the breaker opens after 5 timeouts) and alerted by
 **Error budget:** 5% of successful requests may take longer than 50 ms.
 
 **Measured on kind** (`docs/evidence/phase4-observability.md`, 50 requests/s
-against the mock): p95 4.2 ms, p99 9.5 ms: well inside the objective. One pod
-with a 1-CPU limit stays inside it up to about 400 requests/s (p95 3.5 ms,
-p99 12.2 ms); above that it is CPU-throttled and the p95 can cross 50 ms
+against the mock): p95 4.2 ms, p99 9.5 ms: well inside the objective. On the
+final Phase 5 code one pod with a 1-CPU limit stays inside it up to about 200
+requests/s (p95 9.5 ms, p99 40 ms); at 250 req/s it is CPU-throttled and the
+p95 crosses 50 ms. Before the chaos 2 fix (every request streamed from the
+provider) the same pod reached about 400 requests/s
 (`docs/evidence/phase5-capacity.md`).
 
 ## Alerts: multi-window burn rates
