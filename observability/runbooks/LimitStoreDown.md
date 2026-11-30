@@ -33,12 +33,15 @@ for the Redis timeouts; overhead rises a little while Redis hangs (see
 - If you run `fail_closed` and Redis will be down for long, switch to
   `fail_open` (a config release) to restore traffic, and accept that limits
   are not enforced until Redis is back.
-- After an outage, budgets restart from what Redis still holds; a Redis that
-  lost its data restarts budgets from zero (the ledger has the true record).
-- With `fail_open`, spend made while Redis was down is **not** added to the
-  budgets later (in chaos 3, about half of the run's spend was missing from
-  the counter). If a key's budget matters, compare its spend today in the
-  ledger with the counter and add the difference by hand:
+- After an outage the gateway rebuilds the budgets by itself: each pod waits
+  one ledger flush + 2 s, then raises every key's day and month counters to
+  the spend in the usage ledger (log line `budget counters rebuilt from the
+  usage ledger`). This also covers a Redis that lost its data. It needs the
+  ledger; without one, budgets restart from what Redis still holds.
+- If the rebuild failed (log line `budget counters not rebuilt`, for example
+  because Postgres was down too), restart one gateway pod (each pod rebuilds
+  at startup), or compare a key's spend in the ledger with its counter and add
+  the difference by hand:
 
   ```
   -- Postgres: the key's true spend today (UTC), in USD

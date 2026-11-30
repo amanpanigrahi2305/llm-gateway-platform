@@ -27,7 +27,8 @@ chaos/05-node-drain.sh
 |---|---|---|---|---|
 | 1 | [primary provider returns 503](01-provider-outage.md) | 0 | Failover and the breaker work as designed | none needed |
 | 2 | [primary provider slow (first token after 8 s, limit 5 s)](02-provider-slow.md) | 0 | **The first-token timeout only covered streams**: every normal request waited 8–10 s, no breaker, no alert | b88d767: normal requests are streamed upstream too; p50 back to 99 ms, breakers open in 6 s |
-| 3 | [Redis hung or deleted](03-redis-down.md) | 0 | **A hung Redis cost a timeout per request** (p95 2.67 s bursts); **budgets forget spend** made while Redis is down, and a new Redis restarts them from zero | f8130a1: skip the store for 1 s after an error (p95 105 ms during the pause); spend gap open || 4 | [gateway pods evicted / killed](04-gateway-pods.md) | 0 with the PDB, 247 without, 12 on a crash | The PDB works; without it no pod was ready for 2–3 s | none needed (keep the PDB) |
+| 3 | [Redis hung or deleted](03-redis-down.md) | 0 | **A hung Redis cost a timeout per request** (p95 2.67 s bursts); **budgets forget spend** made while Redis is down, and a new Redis restarts them from zero | f8130a1: skip the store for 1 s after an error (p95 105 ms during the pause); 1fc0b0d: rebuild the budget counters from the ledger after an outage (missing spend $0.25–0.48 → $0.0005) |
+| 4 | [gateway pods evicted / killed](04-gateway-pods.md) | 0 with the PDB, 247 without, 12 on a crash | The PDB works; without it no pod was ready for 2–3 s | none needed (keep the PDB) |
 | 5 | [node drain](05-node-drain.md) | 3,080, and 3,057 with the fix (both dev mocks were on that node) | **A breaker of an idle backup provider stayed "open" for good**, so `ProviderCircuitOpen` never cleared; the 30 s cool-down added 8–23 s of 503 after the mocks were back | 2794150: the breaker leaves "open" on a timer; the alert now clears 64 s after the drain; cool-down length open |
 
 ## What the experiments taught

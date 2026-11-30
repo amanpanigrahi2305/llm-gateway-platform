@@ -6,7 +6,8 @@ fail_open`. Two modes:
 
 - `MODE=hang`: Redis keeps its connections but answers nothing for 180 s
   (`CLIENT PAUSE 180000 ALL`), like a stuck or cut-off server. Run on
-  `gitops-4` (code of b88d767) and again on `gitops-5` with the fix (f8130a1).
+  `gitops-4` (code of b88d767), again on `gitops-5` with the backoff
+  (f8130a1), and on `gitops-7` with the budget rebuild (1fc0b0d).
 - `MODE=kill`: the Redis pod is deleted. Kubernetes starts a new, empty one
   (the dev Redis runs with persistence off: `--save "" --appendonly no`).
 
@@ -156,21 +157,99 @@ Run on `gitops-5` right after the hang run.
   timeouts on 8 pods within 1.2 s); the worst bucket around it had p95
   431 ms, max 1.41 s.
 
+## Second fix: rebuild the budgets from the ledger, 200 ms pool timeout
+
+1fc0b0d `fix(limits): 200 ms Redis pool timeout; rebuild budget counters
+from the ledger`:
+
+- When the limit store comes back after an outage, each pod waits one
+  ledger flush + 2 s (3 s on kind) and raises every key's day and month
+  spend counters to the spend in the usage ledger (one `GROUP BY` per
+  period). It never lowers a counter, so spend counted after Redis came back
+  is not counted twice. The raise is a Lua script, atomic in Redis. Each pod
+  also rebuilds once at startup.
+- `PoolTimeout` is 200 ms like the other Redis timeouts (go-redis's default
+  was 1.2 s).
+
+Released to kind as `gitops-7` (1a890f5) in 60 s, both canary checks passed.
+
+## Result with the rebuild (`gitops-7`)
+
+Run on 2026-11-30 from 16:32 UTC. Redis had been empty since a restart of
+Docker Desktop that morning: before the release the demo key's day counter
+was **$0** while the ledger said **$1.98443** for today. After the rollout
+(each new pod rebuilds at startup) both said **$1.98703**.
+
+| | `gitops-5`: hang | `gitops-7`: hang | `gitops-5`: kill | `gitops-7`: kill |
+|---|---|---|---|---|
+| failed requests | 0 | 0 | 0 | 0 |
+| p95 / max during the fault | 105 ms / 563 ms | 100 ms / 518 ms | 144 ms / 327 ms | 278 ms / 307 ms (249 requests in 2 s) |
+| requests over 1 s in the run | 36 | 0 | 1 | 0 |
+| counter right after the restart | - | - | $0.001079 | $0.000390 |
+| counter at the end | grew $0.178412 in the run | $2.415536 | $0.383695 | $2.844471 |
+| ledger, today, at the end | grew $0.428870 in the run | $2.416043 | $0.860606 | $2.845056 |
+| **spend missing from the budget** | **$0.250458** | **$0.000507 (0.02%)** | **$0.476911 (55%)** | **$0.000585 (0.02%)** |
+
+- **The budgets now follow the ledger.** After the hang the pods rebuilt at
+  16:35:47, about 3 s after the pause ended; after the kill at 16:40:30, when
+  the new Redis answered. In each case one or more pods raised the counters
+  and the others found nothing to raise (log lines below).
+- What is still missing, about $0.0005 per outage, is probably spend from
+  the last moments of the outage that was still in a pod's ledger buffer when
+  the rebuild read the ledger.
+- No network stall happened during these two runs, so the 200 ms pool
+  timeout was not exercised here; the unit test checks the setting.
+
+## Second fix: rebuild the budgets from the ledger, 200 ms pool timeout
+
+1fc0b0d `fix(limits): 200 ms Redis pool timeout; rebuild budget counters
+from the ledger`:
+
+- When the limit store comes back after an outage, each pod waits one
+  ledger flush + 2 s (3 s on kind) and raises every key's day and month
+  spend counters to the spend in the usage ledger (one `GROUP BY` per
+  period). It never lowers a counter, so spend counted after Redis came back
+  is not counted twice. The raise is a Lua script, atomic in Redis. Each pod
+  also rebuilds once at startup.
+- `PoolTimeout` is 200 ms like the other Redis timeouts (go-redis's default
+  was 1.2 s).
+
+Released to kind as `gitops-7` (1a890f5) in 60 s, both canary checks passed.
+
+## Result with the rebuild (`gitops-7`)
+
+Run on 2026-11-30 from 16:32 UTC. Redis had been empty since a restart of
+Docker Desktop that morning: before the release the demo key's day counter
+was **$0** while the ledger said **$1.98443** for today. After the rollout
+(each new pod rebuilds at startup) both said **$1.98703**.
+
+| | `gitops-5`: hang | `gitops-7`: hang | `gitops-5`: kill | `gitops-7`: kill |
+|---|---|---|---|---|
+| failed requests | 0 | 0 | 0 | 0 |
+| p95 / max during the fault | 105 ms / 563 ms | 100 ms / 518 ms | 144 ms / 327 ms | 278 ms / 307 ms (249 requests in 2 s) |
+| requests over 1 s in the run | 36 | 0 | 1 | 0 |
+| counter right after the restart | - | - | $0.001079 | $0.000390 |
+| counter at the end | grew $0.178412 in the run | $2.415536 | $0.383695 | $2.844471 |
+| ledger, today, at the end | grew $0.428870 in the run | $2.416043 | $0.860606 | $2.845056 |
+| **spend missing from the budget** | **$0.250458** | **$0.000507 (0.02%)** | **$0.476911 (55%)** | **$0.000585 (0.02%)** |
+
+- **The budgets now follow the ledger.** After the hang the pods rebuilt at
+  16:35:47, about 3 s after the pause ended; after the kill at 16:40:30, when
+  the new Redis answered. In each case one or more pods raised the counters
+  and the others found nothing to raise (log lines below).
+- What is still missing, about $0.0005 per outage, is probably spend from
+  the last moments of the outage that was still in a pod's ledger buffer when
+  the rebuild read the ledger.
+- No network stall happened during these two runs, so the 200 ms pool
+  timeout was not exercised here; the unit test checks the setting.
+
 ## What is still not covered
 
-- **Budgets forget spend.** While Redis is down (fail open) the spend is not
-  counted, and a Redis that loses its data (the dev Redis has persistence
-  off; an ElastiCache node replaced without a replica would do the same)
-  restarts every counter from zero. Options: keep the
-
-  increments in memory while Redis is down and add them when it is back; or
-  rebuild today's and this month's counters from the ledger after an outage
-  (the ledger is the record; Redis is only the counter). Neither is done; the
-  `LimitStoreDown` runbook now says how to compare a key's ledger spend with
-  its counter and add the difference by hand.
-- Requests already waiting for a Redis connection when the store fails can
-  wait up to 1.2 s (go-redis's default pool timeout); set `PoolTimeout` to
-  200 ms.
+- While Redis is down, budgets are still not enforced (fail open); the
+  rebuild only makes them right again afterwards.
+- The rebuild reads a month of ledger rows after each outage and at each pod
+  start: cheap here, to watch on a large ledger (the `(key_id, ts)` index
+  covers it).
 - A Redis that is slow but answers within 200 ms adds that time to every
   request; the overhead SLO would show it.
 
@@ -370,7 +449,7 @@ Redis day counter grew by: 210288000 nano-USD (from the run output)
 ```
 </details>
 
-<details><summary>Raw output, hang mode with the fix (gitops-5)</summary>
+<details><summary>Raw output, hang mode with the backoff (gitops-5)</summary>
 
 ```
 ## Chaos 3 (hang): limit store down (100 req/s for 330 s)
@@ -678,5 +757,312 @@ demo key's spend today at the end: 383695000 nano-USD
 ledger, today up to the kill fault:   36168|0.470177000
 ledger, today up to the kill run end: 66201|0.860606000
 ledger, kill run from the fault on:   30033|0.390429000
+```
+</details>
+
+<details><summary>Raw output, hang mode with the rebuild (gitops-7)</summary>
+
+```
+## Chaos 3 (hang): limit store down (100 req/s for 330 s)
+demo key's spend today before the test: 1987030000 nano-USD
+  [t=30s] fault: Redis paused: no answers for 180 s
+  [t=210s] recover: Redis pause over
+## Result (33,001 requests)
+
+| phase | seconds | requests | failed | failed by kind | p50 | p95 | p99 | max |
+|---|---|---|---|---|---|---|---|---|
+| before | 31 | 3,031 | 0 (0.00%) | - | 99 ms | 107 ms | 128 ms | 301 ms |
+| during | 179 | 17,919 | 0 (0.00%) | - | 98 ms | 100 ms | 105 ms | 518 ms |
+| after | 121 | 12,051 | 0 (0.00%) | - | 99 ms | 101 ms | 105 ms | 155 ms |
+
+no failed requests after the fault started
+
+### Timeline (5-second buckets by request start)
+
+| t | requests | failed | p50 | p95 | max | event |
+|---|---|---|---|---|---|---|
+| 0 | 454 | 0 | 100 ms | 108 ms | 146 ms |  |
+| 5 | 500 | 0 | 99 ms | 102 ms | 111 ms |  |
+| 10 | 500 | 0 | 99 ms | 101 ms | 129 ms |  |
+| 15 | 495 | 0 | 100 ms | 126 ms | 153 ms |  |
+| 20 | 500 | 0 | 99 ms | 102 ms | 117 ms |  |
+| 25 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 30 | 500 | 0 | 98 ms | 298 ms | 518 ms | fault: Redis paused: no answers for 180 s |
+| 35 | 500 | 0 | 98 ms | 100 ms | 111 ms |  |
+| 40 | 500 | 0 | 97 ms | 100 ms | 107 ms |  |
+| 45 | 495 | 0 | 98 ms | 100 ms | 151 ms |  |
+| 50 | 500 | 0 | 97 ms | 100 ms | 112 ms |  |
+| 55 | 500 | 0 | 98 ms | 101 ms | 107 ms |  |
+| 60 | 500 | 0 | 98 ms | 100 ms | 105 ms |  |
+| 65 | 500 | 0 | 97 ms | 100 ms | 107 ms |  |
+| 70 | 500 | 0 | 98 ms | 99 ms | 105 ms |  |
+| 75 | 495 | 0 | 98 ms | 106 ms | 150 ms |  |
+| 80 | 500 | 0 | 98 ms | 100 ms | 105 ms |  |
+| 85 | 500 | 0 | 98 ms | 99 ms | 104 ms |  |
+| 90 | 500 | 0 | 98 ms | 100 ms | 101 ms |  |
+| 95 | 500 | 0 | 98 ms | 100 ms | 105 ms |  |
+| 100 | 500 | 0 | 98 ms | 101 ms | 110 ms |  |
+| 105 | 496 | 0 | 98 ms | 100 ms | 134 ms |  |
+| 110 | 500 | 0 | 98 ms | 100 ms | 102 ms |  |
+| 115 | 500 | 0 | 97 ms | 99 ms | 102 ms |  |
+| 120 | 500 | 0 | 97 ms | 99 ms | 104 ms |  |
+| 125 | 500 | 0 | 97 ms | 100 ms | 104 ms |  |
+| 130 | 500 | 0 | 97 ms | 99 ms | 101 ms |  |
+| 135 | 495 | 0 | 97 ms | 100 ms | 153 ms |  |
+| 140 | 500 | 0 | 97 ms | 99 ms | 101 ms |  |
+| 145 | 500 | 0 | 97 ms | 99 ms | 102 ms |  |
+| 150 | 500 | 0 | 97 ms | 99 ms | 101 ms |  |
+| 155 | 500 | 0 | 98 ms | 100 ms | 107 ms |  |
+| 160 | 500 | 0 | 98 ms | 101 ms | 108 ms |  |
+| 165 | 494 | 0 | 98 ms | 104 ms | 159 ms |  |
+| 170 | 500 | 0 | 97 ms | 99 ms | 103 ms |  |
+| 175 | 500 | 0 | 97 ms | 99 ms | 101 ms |  |
+| 180 | 500 | 0 | 98 ms | 99 ms | 107 ms |  |
+| 185 | 500 | 0 | 99 ms | 105 ms | 137 ms |  |
+| 190 | 500 | 0 | 98 ms | 100 ms | 104 ms |  |
+| 195 | 494 | 0 | 98 ms | 100 ms | 152 ms |  |
+| 200 | 500 | 0 | 98 ms | 100 ms | 102 ms |  |
+| 205 | 500 | 0 | 97 ms | 99 ms | 101 ms |  |
+| 210 | 500 | 0 | 98 ms | 101 ms | 112 ms | recover: Redis pause over |
+| 215 | 500 | 0 | 99 ms | 102 ms | 110 ms |  |
+| 220 | 500 | 0 | 99 ms | 104 ms | 113 ms |  |
+| 225 | 495 | 0 | 99 ms | 103 ms | 152 ms |  |
+| 230 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 235 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 240 | 500 | 0 | 99 ms | 101 ms | 116 ms |  |
+| 245 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 250 | 501 | 0 | 99 ms | 102 ms | 116 ms |  |
+| 255 | 494 | 0 | 99 ms | 103 ms | 151 ms |  |
+| 260 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 265 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 270 | 500 | 0 | 99 ms | 101 ms | 111 ms |  |
+| 275 | 500 | 0 | 99 ms | 102 ms | 108 ms |  |
+| 280 | 500 | 0 | 99 ms | 102 ms | 108 ms |  |
+| 285 | 495 | 0 | 99 ms | 101 ms | 155 ms |  |
+| 290 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 295 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 300 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 305 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 310 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 315 | 495 | 0 | 99 ms | 102 ms | 154 ms |  |
+| 320 | 500 | 0 | 99 ms | 101 ms | 119 ms |  |
+| 325 | 500 | 0 | 99 ms | 101 ms | 110 ms |  |
+| 330 | 103 | 0 | 99 ms | 102 ms | 118 ms |  |
+
+### Alerts (polled every 10 s)
+
+- LimitStoreDown{}: pending at fault+23s, firing at fault+85s, gone at fault+219s
+demo key's spend today at the end: 2415536000 nano-USD
+
+### Limit store messages in the gateway logs
+  fault+0.2s wrqfb limit store is down fail_open=True error=read tcp 10.244.2.7:59238->10.96.157.135:6379: i/o timeout
+  fault+0.2s z58g8 limit store is down fail_open=True error=read tcp 10.244.1.38:32880->10.96.157.135:6379: i/o timeout
+  fault+0.2s w6wwf limit store is down fail_open=True error=read tcp 10.244.2.4:59150->10.96.157.135:6379: i/o timeout
+  fault+0.2s cg5rx limit store is down fail_open=True error=read tcp 10.244.1.34:56590->10.96.157.135:6379: i/o timeout
+  fault+0.2s rxf4n limit store is down fail_open=True error=read tcp 10.244.2.8:49266->10.96.157.135:6379: i/o timeout
+  fault+0.2s 9shzr limit store is down fail_open=True error=read tcp 10.244.2.2:47620->10.96.157.135:6379: i/o timeout
+  fault+0.3s tbqqg limit store is down fail_open=True error=read tcp 10.244.1.35:39044->10.96.157.135:6379: i/o timeout
+  fault+0.3s 5t695 limit store is down fail_open=True error=read tcp 10.244.2.5:45264->10.96.157.135:6379: i/o timeout
+  fault+0.3s 6dtqq limit store is down fail_open=True error=read tcp 10.244.1.36:41304->10.96.157.135:6379: i/o timeout
+  fault+0.6s 6nnwb limit store is down fail_open=True error=read tcp 10.244.1.37:58960->10.96.157.135:6379: i/o timeout
+  fault+181.3s w6wwf limit store is back 
+  fault+181.4s rxf4n limit store is back 
+  fault+181.4s 6nnwb limit store is back 
+  fault+181.6s z58g8 limit store is back 
+  fault+181.6s cg5rx limit store is back 
+  fault+181.7s 9shzr limit store is back 
+  fault+181.8s 5t695 limit store is back 
+  fault+181.8s tbqqg limit store is back 
+  fault+181.9s wrqfb limit store is back 
+  fault+182.0s 6dtqq limit store is back 
+  limit store is down: 10 times, first fault+0.2s, median fault+0.2s, last fault+0.6s
+  limit store is back: 10 times, first fault+181.3s, median fault+181.7s, last fault+182.0s
+
+### Gateway metrics over the test (Prometheus)
+  sum by (status) (round(increase(llm_gateway_requests_total[461s])))
+    = {status=200} 3.345e+04
+  histogram_quantile(0.95, sum by (le) (rate(llm_gateway_overhead_seconds_bucket[461s])))
+    = {} 0.002362
+  max_over_time(llm_gateway:overhead_slow:ratio_rate5m[461s])
+    = {} 0.006729
+  min_over_time(min(llm_gateway_limit_store_up)[461s:15s])
+    = {} 0
+```
+</details>
+
+<details><summary>Raw output, kill mode with the rebuild (gitops-7)</summary>
+
+```
+## Chaos 3 (kill): limit store down (100 req/s for 330 s)
+demo key's spend today before the test: 2415536000 nano-USD
+  [t=30s] fault: Redis pod deleted
+  [t=33s] recover: new Redis pod answers PING
+demo key's spend today right after the restart: 390000 nano-USD
+## Result (33,001 requests)
+
+| phase | seconds | requests | failed | failed by kind | p50 | p95 | p99 | max |
+|---|---|---|---|---|---|---|---|---|
+| before | 31 | 3,049 | 0 (0.00%) | - | 99 ms | 101 ms | 104 ms | 143 ms |
+| during | 2 | 249 | 0 (0.00%) | - | 98 ms | 278 ms | 304 ms | 307 ms |
+| after | 297 | 29,703 | 0 (0.00%) | - | 99 ms | 101 ms | 105 ms | 141 ms |
+
+no failed requests after the fault started
+
+### Timeline (5-second buckets by request start)
+
+| t | requests | failed | p50 | p95 | max | event |
+|---|---|---|---|---|---|---|
+| 0 | 492 | 0 | 99 ms | 103 ms | 107 ms |  |
+| 5 | 495 | 0 | 99 ms | 102 ms | 143 ms |  |
+| 10 | 500 | 0 | 99 ms | 101 ms | 102 ms |  |
+| 15 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 20 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 25 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 30 | 500 | 0 | 98 ms | 105 ms | 307 ms | fault: Redis pod deleted; recover: new Redis pod answers PING |
+| 35 | 497 | 0 | 99 ms | 106 ms | 132 ms |  |
+| 40 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 45 | 500 | 0 | 99 ms | 100 ms | 104 ms |  |
+| 50 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 55 | 500 | 0 | 99 ms | 103 ms | 108 ms |  |
+| 60 | 500 | 0 | 99 ms | 102 ms | 127 ms |  |
+| 65 | 497 | 0 | 99 ms | 102 ms | 130 ms |  |
+| 70 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 75 | 500 | 0 | 98 ms | 101 ms | 105 ms |  |
+| 80 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 85 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 90 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 95 | 496 | 0 | 99 ms | 102 ms | 135 ms |  |
+| 100 | 500 | 0 | 99 ms | 101 ms | 108 ms |  |
+| 105 | 500 | 0 | 99 ms | 101 ms | 102 ms |  |
+| 110 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 115 | 500 | 0 | 99 ms | 102 ms | 105 ms |  |
+| 120 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 125 | 497 | 0 | 99 ms | 101 ms | 132 ms |  |
+| 130 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 135 | 500 | 0 | 99 ms | 100 ms | 102 ms |  |
+| 140 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 145 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 150 | 500 | 0 | 98 ms | 100 ms | 104 ms |  |
+| 155 | 497 | 0 | 99 ms | 104 ms | 129 ms |  |
+| 160 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 165 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 170 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 175 | 500 | 0 | 99 ms | 102 ms | 108 ms |  |
+| 180 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 185 | 497 | 0 | 99 ms | 103 ms | 131 ms |  |
+| 190 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 195 | 500 | 0 | 99 ms | 104 ms | 135 ms |  |
+| 200 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 205 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 210 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 215 | 498 | 0 | 98 ms | 101 ms | 124 ms |  |
+| 220 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 225 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 230 | 500 | 0 | 99 ms | 101 ms | 128 ms |  |
+| 235 | 500 | 0 | 100 ms | 104 ms | 113 ms |  |
+| 240 | 500 | 0 | 98 ms | 100 ms | 101 ms |  |
+| 245 | 498 | 0 | 99 ms | 101 ms | 122 ms |  |
+| 250 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 255 | 500 | 0 | 99 ms | 101 ms | 103 ms |  |
+| 260 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 265 | 500 | 0 | 99 ms | 101 ms | 104 ms |  |
+| 270 | 500 | 0 | 98 ms | 100 ms | 107 ms |  |
+| 275 | 498 | 0 | 99 ms | 101 ms | 121 ms |  |
+| 280 | 500 | 0 | 99 ms | 101 ms | 115 ms |  |
+| 285 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 290 | 500 | 0 | 98 ms | 100 ms | 102 ms |  |
+| 295 | 500 | 0 | 99 ms | 103 ms | 108 ms |  |
+| 300 | 500 | 0 | 99 ms | 101 ms | 105 ms |  |
+| 305 | 497 | 0 | 99 ms | 105 ms | 141 ms |  |
+| 310 | 500 | 0 | 99 ms | 101 ms | 102 ms |  |
+| 315 | 500 | 0 | 98 ms | 101 ms | 103 ms |  |
+| 320 | 500 | 0 | 99 ms | 101 ms | 107 ms |  |
+| 325 | 500 | 0 | 99 ms | 101 ms | 106 ms |  |
+| 330 | 42 | 0 | 99 ms | 101 ms | 101 ms |  |
+
+### Alerts (polled every 10 s)
+
+- LimitStoreDown{}: pending at fault+12s, gone at fault+43s
+demo key's spend today at the end: 2844471000 nano-USD
+
+### Limit store messages in the gateway logs
+  fault+0.2s 6nnwb limit store is down fail_open=True error=dial tcp 10.96.157.135:6379: connect: connection refused
+  fault+0.2s wrqfb limit store is down fail_open=True error=dial tcp 10.96.157.135:6379: connect: connection refused
+  fault+0.3s rxf4n limit store is down fail_open=True error=dial tcp 10.96.157.135:6379: connect: connection refused
+  fault+0.3s z58g8 limit store is down fail_open=True error=dial tcp 10.96.157.135:6379: connect: connection refused
+  fault+0.3s cg5rx limit store is down fail_open=True error=read tcp 10.244.1.34:34672->10.96.157.135:6379: i/o timeout
+  fault+0.3s 5t695 limit store is down fail_open=True error=read tcp 10.244.2.5:37234->10.96.157.135:6379: i/o timeout
+  fault+0.3s 6dtqq limit store is down fail_open=True error=dial tcp 10.96.157.135:6379: connect: connection refused
+  fault+0.4s tbqqg limit store is down fail_open=True error=read tcp 10.244.1.35:53100->10.96.157.135:6379: i/o timeout
+  fault+0.4s w6wwf limit store is down fail_open=True error=dial tcp 10.96.157.135:6379: connect: connection refused
+  fault+0.4s 9shzr limit store is down fail_open=True error=EOF
+  fault+3.6s w6wwf limit store is back 
+  fault+3.6s 6nnwb limit store is back 
+  fault+3.7s wrqfb limit store is back 
+  fault+3.7s z58g8 limit store is back 
+  fault+3.8s rxf4n limit store is back 
+  fault+3.9s 9shzr limit store is back 
+  fault+4.0s cg5rx limit store is back 
+  fault+4.1s 6dtqq limit store is back 
+  fault+4.3s 5t695 limit store is back 
+  fault+4.6s tbqqg limit store is back 
+  limit store is down: 10 times, first fault+0.2s, median fault+0.3s, last fault+0.4s
+  limit store is back: 10 times, first fault+3.6s, median fault+3.9s, last fault+4.6s
+
+### Gateway metrics over the test (Prometheus)
+  sum by (status) (round(increase(llm_gateway_requests_total[461s])))
+    = {status=200} 3.412e+04
+  histogram_quantile(0.95, sum by (le) (rate(llm_gateway_overhead_seconds_bucket[461s])))
+    = {} 0.002439
+  max_over_time(llm_gateway:overhead_slow:ratio_rate5m[461s])
+    = {} 0.001241
+  min_over_time(min(llm_gateway_limit_store_up)[461s:15s])
+    = {} 0
+```
+</details>
+
+<details><summary>Redis day counter vs ledger today (demo key), gitops-7: before and after the release and after each run</summary>
+
+```
+snapshot [before the release (Redis empty after the Docker restart)] 16:30:07: redis day counter=0 ledger today=1984430000 nano-USD
+snapshot [after the release (each new pod rebuilds once at startup)] 16:32:10: redis day counter=1987030000 ledger today=1987030000 nano-USD
+snapshot [after the hang run] 16:39:41: redis day counter=2415536000 ledger today=2416043000 nano-USD
+snapshot [after the kill run] 16:47:22: redis day counter=2844471000 ledger today=2845056000 nano-USD
+```
+</details>
+
+<details><summary>Gateway log lines of the budget rebuild (time UTC, pod, keys, counters raised)</summary>
+
+```
+16:31:00.775 9shzr budget counters rebuilt from the usage ledger keys=1 raised=2 
+16:31:20.542 w6wwf budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:20.677 tbqqg budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:20.679 cg5rx budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:22.146 5t695 budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:42.551 wrqfb budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:42.552 6dtqq budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:42.553 6nnwb budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:44.626 rxf4n budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:31:45.460 z58g8 budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:35:47.473 w6wwf budget counters rebuilt from the usage ledger keys=1 raised=2 
+16:35:47.481 rxf4n budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:35:47.503 6nnwb budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:35:47.649 z58g8 budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:35:47.715 cg5rx budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:35:47.808 9shzr budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:35:47.923 5t695 budget counters rebuilt from the usage ledger keys=1 raised=1 
+16:35:47.958 tbqqg budget counters rebuilt from the usage ledger keys=1 raised=2 
+16:35:47.987 wrqfb budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:35:48.086 6dtqq budget counters rebuilt from the usage ledger keys=1 raised=2 
+16:40:30.482 z58g8 budget counters rebuilt from the usage ledger keys=1 raised=2 
+16:40:30.492 w6wwf budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:40:30.514 6nnwb budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:40:30.555 wrqfb budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:40:30.647 rxf4n budget counters rebuilt from the usage ledger keys=1 raised=1 
+16:40:30.743 9shzr budget counters rebuilt from the usage ledger keys=1 raised=1 
+16:40:30.782 cg5rx budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:40:30.815 6dtqq budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:40:30.987 5t695 budget counters rebuilt from the usage ledger keys=1 raised=0 
+16:40:31.398 tbqqg budget counters rebuilt from the usage ledger keys=1 raised=0 
 ```
 </details>

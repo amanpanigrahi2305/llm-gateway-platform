@@ -233,7 +233,8 @@ the reset.
 **Trade-off:** like tokens, cost is known only after the answer, so the last
 request can go over the budget; the next one is refused. Redis is the counter,
 the Postgres ledger is the record: if Redis loses its data, budgets restart from
-zero (rebuilding them from the ledger is not done).
+zero. Since Phase 5 the gateway rebuilds them from the ledger after a Redis
+outage and at startup (see "Fail open loses spend" in Phase 5).
 **Measured:** a key with $0.0001/day: 3 requests at $0.000046 each, then 429
 `budget_exceeded`.
 
@@ -249,8 +250,9 @@ in Phase 5).
 **Why fail open:** the gateway exists to keep AI features running. A Redis outage
 should not turn into an outage of every app behind the gateway. The risk is
 bounded: spend can go over budget only for as long as Redis is down, and Phase 5
-adds an alert (`LimitStoreDown`). Phase 5 also showed that this spend is lost
-from the budgets for good, not counted late (chaos 3).
+adds an alert (`LimitStoreDown`). Phase 5 also showed that this spend was lost
+from the budgets for good, not counted late (chaos 3); since then the counters
+are rebuilt from the ledger when Redis is back.
 **When to choose fail closed:** when a hard spend cap matters more than uptime,
 for example a free tier open to the public.
 **Measured:** with Redis stopped, fail open gave 200 in 239–241 ms (250 ms with
@@ -657,7 +659,8 @@ row, a library detail.
 pause 105 ms and max 563 ms (239 ms and 2.76 s before the fix); each pod logged
 "down" once and "back" once. Still seen: in a short network stall, requests
 already waiting for a Redis connection wait up to go-redis's default pool
-timeout (1.2 s); setting `PoolTimeout` to 200 ms is open.
+timeout (1.2 s); since 1fc0b0d `PoolTimeout` is 200 ms like the other Redis
+timeouts.
 
 ### Fail open loses spend from the budgets
 In the same experiment the demo key spent $0.429 (ledger), but its Redis day
@@ -665,10 +668,22 @@ counter grew only $0.210: the $0.228 spent while Redis was paused was never
 added (the same again after the fix: $0.250 of $0.429 missing). Fail open does
 not count late; it does not count at all. When the Redis pod was deleted, the
 new, empty Redis restarted the day's counters from zero: at the end of that
-run the counter said $0.38 for a key that had spent $0.86 that day. Options:
-keep the increments in memory while Redis is down and add them when it is
-back, or rebuild the counters from the ledger after an outage. Not done; the
-`LimitStoreDown` runbook says how to correct a counter by hand.
+run the counter said $0.38 for a key that had spent $0.86 that day.
+**Decision (1fc0b0d):** rebuild the counters from the ledger. When the store
+comes back, each pod waits one ledger flush + 2 s and raises every key's day
+and month counters to the ledger's spend, in one atomic Lua script per
+counter; each pod also does it once at startup.
+**Options:** keep the increments in memory while Redis is down and add them
+when it is back (lost when a pod restarts, and it cannot repair a Redis that
+lost its data).
+**Why raise, never set:** the ledger is written in the background, so a
+counter can be ahead of it; setting would undo spend counted after Redis came
+back.
+**Trade-off:** budgets are still not enforced during the outage, only made
+right afterwards; and each rebuild sums a month of ledger rows.
+**Measured** (`gitops-7`): spend missing from the budget after a 180 s Redis
+pause $0.0005 (0.02%), was $0.250; after a Redis pod deletion $0.0006, was
+$0.477 (55%).
 
 ### Chaos 4: the PDB is worth its time
 Evicting all 10 gateway pods at once: with the PDB (`maxUnavailable: 1`) the
