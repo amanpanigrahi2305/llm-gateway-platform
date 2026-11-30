@@ -31,6 +31,25 @@ chaos/05-node-drain.sh
 | 4 | [gateway pods evicted / killed](04-gateway-pods.md) | 0 with the PDB, 247 without, 12 on a crash | The PDB works; without it no pod was ready for 2–3 s | none needed (keep the PDB) |
 | 5 | [node drain](05-node-drain.md) | 3,080, and 3,057 with the fix (both dev mocks were on that node) | **A breaker of an idle backup provider stayed "open" for good**, so `ProviderCircuitOpen` never cleared; the 30 s cool-down added 8–23 s of 503 after the mocks were back | 2794150: the breaker leaves "open" on a timer; the alert now clears 64 s after the drain; cool-down length open |
 
+### Experiment 3: budgets before and after the ledger rebuild
+
+Demo key, 100 requests/s for 330 s, Redis down from t=30 s. "Before" is
+`gitops-5` (store backoff only), "after" is `gitops-7` (1fc0b0d: budget
+counters rebuilt from the usage ledger when Redis is back, and at startup).
+
+| | Redis paused 180 s, before | Redis paused 180 s, after | Redis pod deleted, before | Redis pod deleted, after |
+|---|---|---|---|---|
+| failed requests | 0 | 0 | 0 | 0 |
+| requests over 1 s | 36 | 0 | 1 | 0 |
+| day counter at the end | grew $0.178412 | $2.415536 | $0.383695 | $2.844471 |
+| ledger, the same moment | grew $0.428870 | $2.416043 | $0.860606 | $2.845056 |
+| **spend missing from the budget** | **$0.250458** | **$0.000507 (0.02%)** | **$0.476911 (55%)** | **$0.000585 (0.02%)** |
+
+The pods rebuilt about 3 s after the pause ended, and right after the new
+Redis answered. Redis had also been empty after a Docker restart: before the
+`gitops-7` rollout the counter was $0 against $1.98443 in the ledger, after
+it both were $1.98703. Details and raw output: [03-redis-down.md](03-redis-down.md).
+
 ## What the experiments taught
 
 - **Measure what the user feels, not only what the SLO measures.** In chaos 2
