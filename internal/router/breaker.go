@@ -37,22 +37,29 @@ type BreakerConfig struct {
 //	closed --N failures in a row--> open --cool-down ends--> half-open --probe ok--> closed
 //	                                 ^                           |
 //	                                 +-------probe failed--------+
+//
+// The move to half-open happens on a timer when the cool-down ends, not only
+// when a request asks: a backup provider that gets no traffic must not stay
+// "open" (and keep ProviderCircuitOpen firing) after it has recovered.
 type Breaker struct {
 	cfg      BreakerConfig
-	now      func() time.Time     // replaced in tests
-	onChange func(from, to State) // called on every state change, under the lock
+	now      func() time.Time                // replaced in tests
+	after    func(d time.Duration, f func()) // runs f after d; replaced in tests
+	onChange func(from, to State)            // called on every state change, under the lock
 
 	mu       sync.Mutex
 	state    State
 	failures int       // failures in a row while closed
 	openedAt time.Time // when the breaker last opened
+	opens    int       // how many times it opened; a timer acts only for its own opening
 	probing  bool      // half-open: the one probe is in flight
 }
 
 // NewBreaker returns a closed breaker. onChange may be nil.
 func NewBreaker(cfg BreakerConfig, onChange func(from, to State)) *Breaker {
 	cfg.Failures = max(cfg.Failures, 1)
-	return &Breaker{cfg: cfg, now: time.Now, onChange: onChange}
+	return &Breaker{cfg: cfg, now: time.Now, onChange: onChange,
+		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 // State returns the current state.
@@ -135,7 +142,20 @@ func (b *Breaker) Abort() {
 func (b *Breaker) trip() {
 	b.failures = 0
 	b.openedAt = b.now()
+	b.opens++
 	b.setState(Open)
+	opening := b.opens
+	b.after(b.cfg.Cooldown, func() { b.cooldownOver(opening) })
+}
+
+// cooldownOver moves an open breaker to half-open when its cool-down ends. The
+// next request becomes the probe. A timer from an earlier opening does nothing.
+func (b *Breaker) cooldownOver(opening int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == Open && b.opens == opening {
+		b.setState(HalfOpen)
+	}
 }
 
 func (b *Breaker) setState(s State) {
