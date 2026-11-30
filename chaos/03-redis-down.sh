@@ -5,7 +5,7 @@
 #   MODE=hang (default): Redis accepts connections but answers nothing for
 #             3 minutes (CLIENT PAUSE), like a stuck or partitioned server.
 #   MODE=kill: the Redis pod is deleted; Kubernetes starts a new one, empty
-#             (the dev Redis keeps its data in an emptyDir).
+#             (the dev Redis runs with persistence off).
 source "$(dirname "$0")/lib.sh"
 MODE=${MODE:-hang}
 OUT=$OUT-$MODE
