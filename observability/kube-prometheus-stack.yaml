@@ -24,7 +24,7 @@ grafana:
   admin:
     existingSecret: grafana-admin   # random password, made by scripts/observability/up.sh
     userKey: admin-user
-    passwordKey: admin-password
+    passwordKey: admin-password   # checkov:skip=CKV_SECRET_6:key names in the Secret, not values
   defaultDashboardsEnabled: false   # only the gateway's dashboards
   sidecar:
     dashboards:
