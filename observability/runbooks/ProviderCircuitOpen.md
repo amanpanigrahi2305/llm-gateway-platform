@@ -29,8 +29,10 @@ alias is open, clients get 503 `providers_unavailable` (see
 ## Fix
 
 - **Provider outage:** nothing to do if failover serves; watch cost if the
-  fallback model is more expensive. The breaker closes by itself after a
-  successful probe.
+  fallback model is more expensive. When the cool-down ends the breaker moves
+  to half-open by itself (the alert clears) and closes after the next
+  successful probe. A backup that gets no traffic can stay half-open (state 1)
+  for a long time; that is normal: the next call to it is the probe.
 - **429 rate limits from the provider:** the gateway is sending more than your
   provider quota. Raise the quota, lower client limits (`policies`), or add a
   second account or provider to the alias.
