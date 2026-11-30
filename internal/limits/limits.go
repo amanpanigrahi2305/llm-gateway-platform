@@ -53,6 +53,13 @@ type Spent struct {
 // requests until the Redis client's own pool happened to start failing fast.
 const StoreBackoff = time.Second
 
+// SpendSource reports what each key has spent since a moment, in nano-USD
+// (1e-9 USD). The usage ledger in Postgres is one: it is the record, while
+// the store only holds counters.
+type SpendSource interface {
+	SpendSince(ctx context.Context, since time.Time) (map[string]int64, error)
+}
+
 // Limiter checks and counts usage per client key.
 type Limiter struct {
 	store     Store
@@ -62,12 +69,87 @@ type Limiter struct {
 	now       func() time.Time
 	storeDown atomic.Bool
 	retryAt   atomic.Int64 // Unix nanoseconds; before this, Admit does not call the store
+
+	spend        SpendSource                     // nil: no rebuild of budget counters
+	rebuildDelay time.Duration                   // wait after the store is back, so the ledger has flushed
+	after        func(d time.Duration, f func()) // runs f after d; replaced in tests
+	rebuilding   atomic.Bool                     // a rebuild is waiting or running
 }
 
 // New returns a Limiter. With failOpen, requests are allowed while the store
 // is down; without it, they are refused with 503.
 func New(store Store, policies map[string]config.Policy, failOpen bool, log *slog.Logger) *Limiter {
-	return &Limiter{store: store, policies: policies, failOpen: failOpen, log: log, now: time.Now}
+	return &Limiter{store: store, policies: policies, failOpen: failOpen, log: log, now: time.Now,
+		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
+}
+
+// RebuildBudgetsFrom turns on the budget rebuild: each time the store comes
+// back after an outage, the limiter waits delay (so usage records of the
+// outage reach the ledger) and then raises today's and this month's spend
+// counters to what src says each key spent. Found by chaos/03-redis-down.sh:
+// with fail open, spend made while Redis is down was never counted, and a
+// new, empty Redis restarted every budget from zero.
+func (l *Limiter) RebuildBudgetsFrom(src SpendSource, delay time.Duration) {
+	l.spend, l.rebuildDelay = src, delay
+}
+
+// RebuildBudgets raises each key's day and month spend counters to the spend
+// in the SpendSource, never lowering one: a counter can be ahead of the
+// ledger, which is written in the background. It needs a store that can
+// raise counters (Redis and the memory store can).
+func (l *Limiter) RebuildBudgets(ctx context.Context) error {
+	raiser, ok := l.store.(CounterRaiser)
+	if !ok || l.spend == nil {
+		return nil
+	}
+	now := l.now().UTC()
+	y, m, d := now.Date()
+	month, err := l.spend.SpendSince(ctx, time.Date(y, m, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		return fmt.Errorf("spend this month: %w", err)
+	}
+	day, err := l.spend.SpendSince(ctx, time.Date(y, m, d, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		return fmt.Errorf("spend today: %w", err)
+	}
+	raised := 0
+	raise := func(key string, n int64, ttl time.Duration) error {
+		changed, err := raiser.RaiseTo(ctx, key, n, ttl)
+		if changed {
+			raised++
+		}
+		return err
+	}
+	for keyID, n := range day {
+		w := l.window(keyID)
+		if err := raise(w.day, n, w.untilDay+time.Hour); err != nil {
+			return err
+		}
+	}
+	for keyID, n := range month {
+		w := l.window(keyID)
+		if err := raise(w.month, n, w.untilMonth+time.Hour); err != nil {
+			return err
+		}
+	}
+	l.log.Info("budget counters rebuilt from the usage ledger", "keys", len(month), "raised", raised)
+	return nil
+}
+
+// scheduleRebuild starts one rebuild after rebuildDelay, unless one is
+// already waiting.
+func (l *Limiter) scheduleRebuild() {
+	if l.spend == nil || !l.rebuilding.CompareAndSwap(false, true) {
+		return
+	}
+	l.after(l.rebuildDelay, func() {
+		defer l.rebuilding.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := l.RebuildBudgets(ctx); err != nil {
+			l.log.Warn("budget counters not rebuilt", "error", err.Error())
+		}
+	})
 }
 
 // window holds the counter keys for the current minute, day and month, and
@@ -195,6 +277,7 @@ func (l *Limiter) storeDownDecision() Decision {
 func (l *Limiter) storeUp() {
 	if l.storeDown.CompareAndSwap(true, false) {
 		l.log.Info("limit store is back")
+		l.scheduleRebuild()
 	}
 }
 

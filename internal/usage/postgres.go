@@ -3,9 +3,12 @@ package usage
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -67,6 +70,33 @@ func (p *Postgres) Migrate(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// SpendSince returns each key's summed cost since the given time, in whole
+// nano-USD (1e-9 USD), the unit of the budget counters. The limiter uses it to
+// rebuild its counters after a Redis outage. A ledger without its table yet
+// has spent nothing.
+func (p *Postgres) SpendSince(ctx context.Context, since time.Time) (map[string]int64, error) {
+	rows, err := p.pool.Query(ctx,
+		"SELECT key_id, (sum(cost_usd) * 1000000000)::bigint FROM usage_records WHERE ts >= $1 GROUP BY key_id", since)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table
+			return map[string]int64{}, nil
+		}
+		return nil, err
+	}
+	out := map[string]int64{}
+	for rows.Next() {
+		var key string
+		var n int64
+		if err := rows.Scan(&key, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out[key] = n
+	}
+	return out, rows.Err()
 }
 
 // WriteBatch inserts records with COPY, the fastest way to load many rows.

@@ -156,13 +156,26 @@ func serve(args []string) error {
 	if limiter != nil {
 		m.LimitStore(limiter.StoreDown)
 	}
-	ledger, closeLedger, err := newLedger(cfg, log)
+	ledger, ledgerDB, closeLedger, err := newLedger(cfg, log)
 	if err != nil {
 		return err
 	}
 	defer closeLedger() // runs after shutdown(), so the last records are written
 	if ledger != nil {
 		m.Ledger(ledger.Stats)
+	}
+	if limiter != nil && ledgerDB != nil {
+		// Budget counters follow the ledger after every limit-store outage
+		// (once its records have been flushed), and once at startup, which
+		// also covers a Redis that lost its data while no request was running.
+		limiter.RebuildBudgetsFrom(ledgerDB, cfg.Ledger.FlushInterval+2*time.Second)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := limiter.RebuildBudgets(ctx); err != nil {
+				log.Warn("budget counters not rebuilt at startup", "error", err.Error())
+			}
+		}()
 	}
 
 	var responseCache *cache.Cache
@@ -278,28 +291,29 @@ func newLimiter(cfg *config.Config, log *slog.Logger) (*limits.Limiter, func(), 
 }
 
 // newLedger starts the Postgres usage ledger when ledger.database_url_env is
-// set. The returned function writes what is left and closes the pool.
-func newLedger(cfg *config.Config, log *slog.Logger) (*usage.Ledger, func(), error) {
+// set; the Postgres handle is returned too, for reading spend back. The
+// returned function writes what is left and closes the pool.
+func newLedger(cfg *config.Config, log *slog.Logger) (*usage.Ledger, *usage.Postgres, func(), error) {
 	env := cfg.Ledger.DatabaseURLEnv
 	if env == "" {
 		log.Info("usage ledger is off; usage records go to the log only")
-		return nil, func() {}, nil
+		return nil, nil, func() {}, nil
 	}
 	url := os.Getenv(env)
 	if url == "" {
-		return nil, nil, fmt.Errorf("ledger: environment variable %s is empty", env)
+		return nil, nil, nil, fmt.Errorf("ledger: environment variable %s is empty", env)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	password := ""
 	if pe := cfg.Ledger.PasswordEnv; pe != "" {
 		if password = os.Getenv(pe); password == "" {
-			return nil, nil, fmt.Errorf("ledger: environment variable %s is empty", pe)
+			return nil, nil, nil, fmt.Errorf("ledger: environment variable %s is empty", pe)
 		}
 	}
 	db, err := usage.NewPostgres(ctx, url, password)
 	if err != nil {
-		return nil, nil, fmt.Errorf("ledger: %w", err)
+		return nil, nil, nil, fmt.Errorf("ledger: %w", err)
 	}
 	if err := db.Ping(ctx); err != nil {
 		// Start anyway: the ledger is not on the request path.
@@ -308,7 +322,7 @@ func newLedger(cfg *config.Config, log *slog.Logger) (*usage.Ledger, func(), err
 	lc := cfg.Ledger
 	l := usage.NewLedger(db, usage.LedgerOptions{BufferSize: lc.BufferSize, BatchSize: lc.BatchSize,
 		FlushInterval: lc.FlushInterval}, log)
-	return l, func() {
+	return l, db, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := l.Close(ctx); err != nil {

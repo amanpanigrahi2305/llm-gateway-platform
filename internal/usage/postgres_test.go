@@ -66,4 +66,22 @@ func TestPostgres(t *testing.T) {
 	if n != 2 || cost != 0.000046 || failovers != 1 || !ts.Equal(now) {
 		t.Errorf("rows %d, cost %v, failovers %d, ts %v; want 2, 0.000046, 1, %v", n, cost, failovers, ts, now)
 	}
+
+	// SpendSince sums per key, in nano-USD, and only from the given time on.
+	key := prefix + "key"
+	more := []Record{
+		{Time: now, RequestID: prefix + "3", KeyID: key, Status: 200, CostUSD: 0.000046, Attempts: 1},
+		{Time: now, RequestID: prefix + "4", KeyID: key, Status: 200, CostUSD: 0.000001234, Attempts: 1},
+		{Time: now.Add(-48 * time.Hour), RequestID: prefix + "5", KeyID: key, Status: 200, CostUSD: 1, Attempts: 1},
+	}
+	if err := p.WriteBatch(ctx, more); err != nil {
+		t.Fatal(err)
+	}
+	spent, err := p.SpendSince(ctx, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spent[key] != 47_234 {
+		t.Errorf("SpendSince = %d nano-USD for the test key, want 47234 (the 2-day-old row left out)", spent[key])
+	}
 }

@@ -27,6 +27,10 @@ func NewRedisStore(url string) (*RedisStore, error) {
 	opt.DialTimeout = 200 * time.Millisecond
 	opt.ReadTimeout = 200 * time.Millisecond
 	opt.WriteTimeout = 200 * time.Millisecond
+	// The wait for a free pooled connection. The go-redis default is the read
+	// timeout + 1 s = 1.2 s: in chaos/03-redis-down.sh, requests queued behind
+	// a stuck dial waited that long during short network stalls.
+	opt.PoolTimeout = 200 * time.Millisecond
 	opt.DialerRetries = 1
 	opt.MaxRetries = -1 // -1 turns command retries off
 	opt.MaintNotificationsConfig = &maintnotifications.Config{Mode: maintnotifications.ModeDisabled}
@@ -46,6 +50,23 @@ func (s *RedisStore) IncrBy(ctx context.Context, key string, n int64, ttl time.D
 		return 0, err
 	}
 	return incr.Val(), nil
+}
+
+// raiseScript sets KEYS[1] to ARGV[1] with an expiry of ARGV[2] ms, but only
+// when the current value is lower. A script runs atomically in Redis, so no
+// INCRBY from another replica can slip in between the read and the write.
+var raiseScript = redis.NewScript(`
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+if tonumber(ARGV[1]) > cur then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return 1
+end
+return 0`)
+
+// RaiseTo sets the counter at key to n if it is lower.
+func (s *RedisStore) RaiseTo(ctx context.Context, key string, n int64, ttl time.Duration) (bool, error) {
+	changed, err := raiseScript.Run(ctx, s.client, []string{key}, n, ttl.Milliseconds()).Int()
+	return changed == 1, err
 }
 
 // Get reads several counters in one round trip (MGET).

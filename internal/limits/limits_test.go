@@ -167,6 +167,76 @@ func TestStoreRecovery(t *testing.T) {
 	}
 }
 
+// fakeLedger answers SpendSince from two maps: since the 1st of the month, and
+// since midnight (testNow is 24 November).
+type fakeLedger struct{ month, day map[string]int64 }
+
+func (f fakeLedger) SpendSince(_ context.Context, since time.Time) (map[string]int64, error) {
+	if since.Day() == 1 {
+		return f.month, nil
+	}
+	return f.day, nil
+}
+
+// The rebuild raises counters that are behind the ledger and leaves alone
+// counters that are ahead of it (spend counted after Redis came back that the
+// background ledger has not written yet).
+func TestRebuildBudgetsRaisesOnlyLowCounters(t *testing.T) {
+	store := NewMemoryStore()
+	l := newTestLimiter(store, config.Policy{DailyUSD: 1, MonthlyUSD: 10}, true)
+	ctx := context.Background()
+	a, b := l.window("a"), l.window("b")
+	_, _ = store.IncrBy(ctx, a.day, 100, time.Hour)
+	_, _ = store.IncrBy(ctx, b.day, 900, time.Hour)
+	l.RebuildBudgetsFrom(fakeLedger{
+		month: map[string]int64{"a": 800, "b": 300},
+		day:   map[string]int64{"a": 500, "b": 300},
+	}, 0)
+	if err := l.RebuildBudgets(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := store.Get(ctx, a.day, a.month, b.day, b.month)
+	if !slices.Equal(got, []int64{500, 800, 900, 300}) {
+		t.Errorf("counters a.day a.month b.day b.month = %v; want [500 800 900 300]", got)
+	}
+	if !strings.Contains(l.logs.String(), `"raised":3`) {
+		t.Errorf("logs %q; want 3 counters raised", l.logs)
+	}
+}
+
+// After a store outage the budgets follow the ledger again: a key that spent
+// its daily budget while Redis was down (fail open) is refused once the
+// rebuild has run, and only one rebuild is scheduled per recovery.
+func TestRebuildAfterStoreOutage(t *testing.T) {
+	l := newTestLimiter(&failingStore{}, config.Policy{DailyUSD: 0.0005}, true) // 500,000 nano-USD
+	var timers []func()
+	var delays []time.Duration
+	l.after = func(d time.Duration, f func()) { delays, timers = append(delays, d), append(timers, f) }
+	l.RebuildBudgetsFrom(fakeLedger{
+		month: map[string]int64{"dev": 600_000},
+		day:   map[string]int64{"dev": 600_000}, // spent while Redis was down
+	}, 3*time.Second)
+	ctx := context.Background()
+
+	l.Admit(ctx, "dev", "p") // Redis is down: allowed (fail open)
+	store := NewMemoryStore()
+	store.now = l.Limiter.now
+	l.store = store // Redis is back, empty
+	l.advance(StoreBackoff)
+	if d := l.Admit(ctx, "dev", "p"); !d.Allowed {
+		t.Fatalf("before the rebuild: %+v; the empty counter still allows the key", d)
+	}
+	l.advance(StoreBackoff)
+	l.Admit(ctx, "dev", "p")
+	if len(timers) != 1 || delays[0] != 3*time.Second {
+		t.Fatalf("%d rebuilds scheduled (delays %v); want one, after 3s", len(timers), delays)
+	}
+	timers[0]() // the delay is over: the ledger has flushed
+	if d := l.Admit(ctx, "dev", "p"); d.Allowed || d.Reason != ReasonDaily {
+		t.Fatalf("after the rebuild: %+v; want refused with daily_budget", d)
+	}
+}
+
 func TestNoLimitsSkipsTheStore(t *testing.T) {
 	store := &failingStore{}
 	l := newTestLimiter(store, config.Policy{}, false)
@@ -190,6 +260,24 @@ func TestMemoryStoreExpiry(t *testing.T) {
 	now = now.Add(time.Minute)
 	if vals, _ := m.Get(ctx, "k", "missing"); vals[0] != 0 || vals[1] != 0 {
 		t.Fatalf("after expiry Get = %v, want [0 0]", vals)
+	}
+}
+
+// Every wait on Redis is short, including the wait for a free pooled
+// connection (go-redis's default is 1.2 s). No Redis needed: the client
+// connects lazily.
+func TestRedisStoreTimeouts(t *testing.T) {
+	s, err := NewRedisStore("redis://localhost:6379/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	o := s.client.Options()
+	for name, got := range map[string]time.Duration{"dial": o.DialTimeout, "read": o.ReadTimeout,
+		"write": o.WriteTimeout, "pool": o.PoolTimeout} {
+		if got != 200*time.Millisecond {
+			t.Errorf("%s timeout = %v, want 200ms", name, got)
+		}
 	}
 }
 
@@ -221,6 +309,21 @@ func TestRedisStore(t *testing.T) {
 	vals, err := s.Get(ctx, key, key+":missing")
 	if err != nil || vals[0] != 5 || vals[1] != 0 {
 		t.Fatalf("Get = %v, %v; want [5 0]", vals, err)
+	}
+	if changed, err := s.RaiseTo(ctx, key, 3, time.Hour); err != nil || changed {
+		t.Fatalf("RaiseTo(3) over 5 = %v, %v; want unchanged", changed, err)
+	}
+	if changed, err := s.RaiseTo(ctx, key, 9, time.Hour); err != nil || !changed {
+		t.Fatalf("RaiseTo(9) over 5 = %v, %v; want changed", changed, err)
+	}
+	if n, err := s.IncrBy(ctx, key, 1, time.Minute); err != nil || n != 10 {
+		t.Fatalf("IncrBy after RaiseTo = %d, %v; want 10", n, err)
+	}
+	if ttl := s.client.TTL(ctx, key).Val(); ttl <= time.Minute {
+		t.Errorf("TTL after RaiseTo = %v; want the new expiry (1h)", ttl)
+	}
+	if err := s.client.Set(ctx, key, 5, time.Minute).Err(); err != nil { // back to the old state
+		t.Fatal(err)
 	}
 
 	l := New(s, map[string]config.Policy{"p": {RequestsPerMinute: 2}}, false, slog.New(slog.DiscardHandler))

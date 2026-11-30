@@ -16,6 +16,15 @@ type Store interface {
 	Get(ctx context.Context, keys ...string) ([]int64, error)
 }
 
+// CounterRaiser is a Store that can raise a counter to at least n in one
+// atomic step, never lowering it. The budget rebuild uses it: a counter that
+// already holds more (spend counted after Redis came back) is left alone.
+type CounterRaiser interface {
+	// RaiseTo sets the counter at key to n if it is lower (or missing), with
+	// a new expiry of ttl. It reports whether the counter changed.
+	RaiseTo(ctx context.Context, key string, n int64, ttl time.Duration) (bool, error)
+}
+
 // MemoryStore keeps counters in this process. With more than one gateway
 // replica it is wrong: each replica counts only its own requests, so a key
 // could use N times its limit with N replicas. Use Redis there.
@@ -51,6 +60,18 @@ func (m *MemoryStore) IncrBy(_ context.Context, key string, n int64, ttl time.Du
 	v.n += n
 	m.values[key] = v
 	return v.n, nil
+}
+
+// RaiseTo sets the counter at key to n if it is lower.
+func (m *MemoryStore) RaiseTo(_ context.Context, key string, n int64, ttl time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	if v, ok := m.values[key]; ok && now.Before(v.expires) && v.n >= n {
+		return false, nil
+	}
+	m.values[key] = memoryValue{n: n, expires: now.Add(ttl)}
+	return true, nil
 }
 
 // Get returns the counters' values.
