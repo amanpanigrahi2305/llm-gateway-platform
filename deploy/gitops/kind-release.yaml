@@ -3,7 +3,7 @@
 # image.tag. Images are built and loaded into kind first:
 #   make kind-load TAG=gitops-2
 image:
-  tag: gitops-4                # b88d767: first-token timeout for normal requests
+  tag: gitops-5                # f8130a1: limit-store backoff
 
 # Canary with Argo Rollouts. 10 replicas so that the 10% step is one pod.
 autoscaling:
