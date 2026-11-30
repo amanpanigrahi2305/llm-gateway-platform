@@ -59,8 +59,8 @@ jobs:
         run: make helm-lint
       - name: checkov (Dockerfile, chart, workflows, Terraform; skips in .checkov.yaml)
         run: |
-          pipx install checkov==3.4.6
-          checkov -d .
+          pipx install "checkov==$(make -s checkov-version)"
+          make checkov
 
   terraform:
     name: terraform (fmt, validate, mocked tests, tflint; offline)

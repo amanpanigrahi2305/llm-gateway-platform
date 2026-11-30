@@ -9,9 +9,11 @@ TAG        ?= dev
 COMPOSE    := docker compose -f deploy/compose/compose.yaml --env-file .env
 KIND_NAME  := llm-gateway
 METRICS_SERVER_VERSION := v0.9.1
+# CI installs this Checkov version too (make -s checkov-version)
+CHECKOV_VERSION := 3.4.6
 
 .PHONY: help build test test-integration lint fmt run-mock run-gateway gen-key clean dev-up dev-down \
-	docker-build docker-build-multiarch compose-up compose-down helm-lint kind-up deploy kind-load observability-up gitops-up rules-test smoke scan kind-down tf-check aws-up aws-down
+	docker-build docker-build-multiarch compose-up compose-down helm-lint kind-up deploy kind-load observability-up gitops-up rules-test smoke scan checkov checkov-version ci-local kind-down tf-check aws-up aws-down
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -110,8 +112,22 @@ scan: ## the CI scans: Trivy on both images (fails on CRITICAL), Checkov, gitlea
 	$(MAKE) docker-build TAG=scan
 	trivy image --no-progress --scanners vuln --severity CRITICAL --exit-code 1 $(IMAGE):scan
 	trivy image --no-progress --scanners vuln --severity CRITICAL --exit-code 1 $(MOCK_IMAGE):scan
-	checkov -d .
+	$(MAKE) checkov
 	gitleaks git . --redact --no-banner
+
+checkov: ## Checkov as CI runs it: pinned version, all frameworks incl. secrets, only files git would commit
+	CHECKOV_VERSION=$(CHECKOV_VERSION) scripts/ci/checkov.sh
+
+checkov-version:
+	@echo $(CHECKOV_VERSION)
+
+ci-local: ## the CI "checks" job on this machine: alert rules, gitleaks (all commits), actionlint, helm lint, Checkov
+	$(MAKE) rules-test
+	gitleaks git . --redact --no-banner
+	actionlint
+	$(MAKE) helm-lint
+	$(MAKE) checkov
+	@echo "ci-local: all checks passed"
 
 kind-down: ## delete the kind cluster
 	kind delete cluster --name $(KIND_NAME)
