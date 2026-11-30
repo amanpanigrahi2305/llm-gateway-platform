@@ -175,7 +175,9 @@ the client.
 at once. After a 30 s cool-down it lets **one** probe request through
 (half-open): success closes it, failure opens it again for a new cool-down.
 When every target's breaker is open, the client gets 503 `providers_unavailable`
-at once.
+at once. Since Phase 5 the move to half-open happens on a timer when the
+cool-down ends, not only when a request asks, so an idle backup does not stay
+"open" with its alert firing (see "Chaos 5" in Phase 5).
 **Options:** failure rate over a time window; no breaker (retries only).
 **Why:** without a breaker, every request first waits for the dead provider to
 fail (or time out) before it fails over. "N failures in a row" is easy to
@@ -240,11 +242,15 @@ zero (rebuilding them from the ledger is not done).
 Fail open lets requests through without limits; fail closed refuses them with
 503 `limit_store_unavailable`. Redis calls have 200 ms timeouts and no retries, so
 a dead Redis is noticed in milliseconds. The outage is logged once when it
-starts and once when it ends, not once per request.
+starts and once when it ends, not once per request. Since Phase 5, after a
+failed call each pod applies the rule for 1 s without calling Redis, so a hung
+Redis costs one timeout per pod per second, not one per request (see "Chaos 3"
+in Phase 5).
 **Why fail open:** the gateway exists to keep AI features running. A Redis outage
 should not turn into an outage of every app behind the gateway. The risk is
 bounded: spend can go over budget only for as long as Redis is down, and Phase 5
-adds an alert (`LimitStoreDown`).
+adds an alert (`LimitStoreDown`). Phase 5 also showed that this spend is lost
+from the budgets for good, not counted late (chaos 3).
 **When to choose fail closed:** when a hard spend cap matters more than uptime,
 for example a free tier open to the public.
 **Measured:** with Redis stopped, fail open gave 200 in 239–241 ms (250 ms with
@@ -536,7 +542,168 @@ every ledger write succeeded. Without the metric this would have looked healthy:
 requests never wait for the ledger.
 
 ## Phase 5 — SRE
-_TBD_
+
+Evidence: `docs/SLOs.md`, `docs/evidence/phase5-slo-rules.md`,
+`docs/evidence/phase5-capacity.md`, `chaos/`, `docs/postmortems/`.
+
+### SLOs on what the gateway controls
+**Decision:** two SLOs over 30 days. Availability: 99.9% of requests without a
+5xx (4xx, including 429 rate limits and budget blocks, are not counted).
+Latency: 95% of successful requests spend at most 50 ms in the gateway itself
+(request time minus time inside provider calls).
+**Options:** an objective on total latency or time to first token; counting
+429 as errors.
+**Why:** total latency belongs to the model and the answer length; the
+gateway can only promise not to add much. A 429 is a decision about a client;
+counting it would let one client use up everyone's error budget.
+**Trade-off:** a slow provider burns no budget at all. Chaos 2 showed it
+(overhead p95 2.5 ms while users waited 8–10 s). That case is the job of the
+first-token timeout and `ProviderCircuitOpen`; a provider slow but under its
+timeout is not alerted yet.
+
+### Burn-rate alerts, unit-tested, and the tests checked by mutation
+**Decision:** the SRE workbook's four burn-rate pairs for both SLOs (14.4x over
+1 h and 5 min, 6x over 6 h and 30 min: page; 3x over 1 day and 2 h, 1x over
+3 days and 6 h: ticket), built on recording rules. Four dependency alerts
+(`ProviderCircuitOpen`, `BudgetNearlyExhausted`, `LimitStoreDown`,
+`LedgerWritesFailing`), each with a runbook.
+**Options:** "error rate above X% for 5 minutes"; one window per alert.
+**Why:** a plain threshold pages on short blips and never pages on a slow leak
+that still eats the budget. The long window proves the burn is real, the short
+one lets the alert stop soon after a fix.
+**How it is checked:** 13 promtool unit tests in CI. A mutation check weakens
+6 thresholds one at a time; each change makes a test fail, so the tests can
+actually catch a broken rule.
+**Trade-off:** many recording rules (7 windows). On kind Prometheus keeps 2
+days, so the 3-day window really covers at most 2.
+
+### Capacity: one pod, inside the cluster, open model
+**Decision:** k6 runs as a Job inside the cluster against one gateway pod
+(1-CPU limit) in its own namespace, with a constant arrival rate, in 60 s steps
+from 100 to 600 req/s. A step passes with under 0.1% errors, overhead p95 at
+most 50 ms, and at least 99% of the planned requests sent. Overhead and CPU
+come from the pod's own metrics, read before and after each step.
+**Options:** k6 on the laptop through the NodePort (as the chaos tests do);
+a fixed number of virtual users (closed model).
+**Why:** from the laptop, every request also goes through Docker's port
+forwarder, which adds its own delay. A closed model hides overload: when the
+server slows down, a fixed number of users simply sends fewer requests. An
+open model keeps sending, so a full pod shows up as queueing.
+**Measured:** on the final code, about **200 req/s per pod** (overhead p95
+9.5 ms, p99 40 ms, 0 failed, 0.86 cores); at 250 and 300 req/s the pod is
+CPU-throttled and overhead p95 goes to 54–413 ms. Planning number: 150 req/s
+per pod. Before the chaos 2 fix the same pod reached about 400 req/s; an A/B
+on the same laptop state (old, new, old, new) put the difference on the fix:
+**20–43% more CPU per request**, because the gateway now parses one stream
+chunk per word instead of one JSON answer (`docs/evidence/phase5-capacity.md`).
+**Trade-off:** the mock answers in ~100 ms. Real answers keep requests open for
+seconds, so with real providers memory and connections per pod matter more
+than CPU; this test does not cover that.
+
+### HPA: start adding pods long before a pod is full
+**Decision:** keep the target at 70% of a 250m CPU request. On the final code
+that is about 35 req/s per pod (175m at ~5 ms of CPU per request), while one
+pod can serve about 200.
+**Why:** scale-out took 30–60 s to decide and 45–87 s until all new pods were
+ready (four runs). Meanwhile the existing pods take the extra traffic;
+starting at under 20% of capacity lets them absorb a ~5x jump.
+**Trade-off:** more pods than strictly needed. Revisit with EKS numbers
+(Phase 6b).
+
+### Chaos experiments: written hypothesis, scripted faults, mocks only
+**Decision:** five scripts in `chaos/`. Each writes its hypothesis first, sends
+steady open-model load (100 req/s) through the NodePort, injects one fault at a
+known time, and ends with the same report: failures and latency before, during
+and after, a 5-second timeline, when each alert was pending, firing and gone,
+and the matching log lines. Each write-up keeps the raw output.
+**Options:** Chaos Mesh or Litmus.
+**Why scripts:** the faults here are simple (the mock's admin API, Redis
+`CLIENT PAUSE`, pod deletion, eviction, a node drain). Scripts need nothing
+installed in the cluster and are easy to read. Network faults (added latency,
+partitions) would need Chaos Mesh; that is the next step.
+**Trade-off:** the laptop adds noise that every report has to be read with:
+in the first runs a periodic ~2.3 s client-side delay about every 32 s; after
+a restart of Docker Desktop, a WSL clock that steps back ~2 s every ~30 s, and
+short DNS and network stalls inside kind (Redis and mock timeouts on all pods
+at once, every few minutes).
+
+### Chaos 2: the first-token timeout did not cover normal requests
+Found when mock-a's first token took 8 s against a 5 s `ttft_timeout`: every
+normal request waited the full 8 s (p50 8.06 s), no breaker opened and no
+alert fired. The timer only ran for streams. Since b88d767 the router streams
+from the provider for normal requests too and joins the chunks, so one timer
+covers every request, and a timed-out target is not tried a second time. With
+the fix: p50 99 ms during the same fault, all 10 breakers open within 6 s,
+`ProviderCircuitOpen` firing at fault+94 s, 0 failed requests in both runs
+(`chaos/02-provider-slow.md`). **The price** is CPU: 20–43% more per request,
+which halved one pod's capacity on the laptop (about 400 → 200 req/s). Kept on
+purpose: without it a hung provider holds every normal request for up to 5
+minutes, and more pods are cheaper than that.
+
+### Chaos 3: a hung Redis cost a timeout per request
+**Decision:** after a failed limit-store call, each pod applies its fail-open
+or fail-closed rule for 1 s (`StoreBackoff`) without calling Redis; the first
+call after that probes it.
+**Why:** with Redis paused (it keeps connections but answers nothing), every
+request waited for the read timeout and then a dial timeout: p95 2.67 s in the
+first seconds of the fault, and again later, with 0 failed requests. It got
+better only because the Redis client stops dialing after 20 failed dials in a
+row, a library detail.
+**Options:** a full circuit breaker for the store; a shorter timeout.
+**Trade-off:** for up to 1 s after Redis is back, limits are still skipped
+(fail open) or requests still refused (fail closed). That is small next to the
+1-minute rate windows.
+**Measured** (`gitops-5`, same 180 s pause): 0 failed requests; p95 during the
+pause 105 ms and max 563 ms (239 ms and 2.76 s before the fix); each pod logged
+"down" once and "back" once. Still seen: in a short network stall, requests
+already waiting for a Redis connection wait up to go-redis's default pool
+timeout (1.2 s); setting `PoolTimeout` to 200 ms is open.
+
+### Fail open loses spend from the budgets
+In the same experiment the demo key spent $0.429 (ledger), but its Redis day
+counter grew only $0.210: the $0.228 spent while Redis was paused was never
+added (the same again after the fix: $0.250 of $0.429 missing). Fail open does
+not count late; it does not count at all. When the Redis pod was deleted, the
+new, empty Redis restarted the day's counters from zero: at the end of that
+run the counter said $0.38 for a key that had spent $0.86 that day. Options:
+keep the increments in memory while Redis is down and add them when it is
+back, or rebuild the counters from the ledger after an outage. Not done; the
+`LimitStoreDown` runbook says how to correct a counter by hand.
+
+### Chaos 4: the PDB is worth its time
+Evicting all 10 gateway pods at once: with the PDB (`maxUnavailable: 1`) the
+evictions went one by one, at least 9 pods stayed ready and **0 requests
+failed**, but it took 94 s. Without the PDB all pods turned unready together,
+no pod was ready for 2–3 s and **247 requests were refused**. A crash of 5
+pods (force delete, where no PDB applies) cost 12 requests in under a second.
+No code change; the lesson for operations is to never delete the PDB to speed
+up a drain (`chaos/04-gateway-pods.md`).
+
+### Chaos 5: a breaker must leave "open" on its own
+**Decision:** when a breaker opens it starts a timer; when the cool-down ends
+it moves to half-open by itself, and the next request is the probe.
+**Why:** a node drain took both dev mocks away; every pod opened both
+breakers. On a pod whose mock-a probe succeeded first, nothing called mock-b
+again, so its breaker stayed "open" and `ProviderCircuitOpen{mock-b}` was
+still firing about 25 minutes later, for a healthy provider. The state only
+changed when a request asked.
+**Options:** report the state at scrape time instead (the metric would be
+right, but the breaker itself would still say "open"); an active health check
+per provider.
+**Measured** (`gitops-6`): all 10 opened breakers moved to half-open on their
+timers, 7 closed on their first probe, the alert was gone 64 s after the drain
+began.
+**Still open:** the 30 s cool-down. In the re-run the mocks were back after
+7 s, but requests got 503 for 23 s more; a short first cool-down that grows on
+repeated failures would cut that (`chaos/05-node-drain.md`).
+
+### The postmortem: the ledger incident
+**Decision:** the postmortem in `docs/postmortems/` is the Phase 4 ledger
+incident (3,839 usage records lost after an Argo CD sync), not a chaos result.
+**Why:** it really happened without being planned, it lost data for good, and
+nothing alerted. It also changed the system: the chart fix, the
+`LedgerWritesFailing` alert and its runbook. The chaos findings were caught in
+planned tests and fixed the same day; they are in `chaos/`.
 
 ## Phase 6 — Terraform / AWS
 
